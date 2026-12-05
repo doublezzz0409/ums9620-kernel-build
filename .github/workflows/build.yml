@@ -53,7 +53,8 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
             build-essential bc flex bison libssl-dev libelf-dev \
-            cpio rsync zip unzip python3 xz-utils ccache
+            cpio rsync zip unzip python3 xz-utils ccache \
+            binutils-aarch64-linux-gnu
           echo "=== 版本 ==="
           clang --version | head -2 || echo "系统无 clang（下面会装 LLVM）"
           make --version | head -1
@@ -97,7 +98,7 @@ jobs:
           # 它本来就是过期的（NET_ACT_BPF 等与提交记录不符），删掉即可。
           rm -f .config .config.old
           mkdir -p out
-          make O=out ARCH=$ARCH LLVM=1 LLVM_IAS=1 "$DEFCONFIG"
+          make O=out ARCH=$ARCH LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- "$DEFCONFIG"
           echo "=== 关键配置实测值 ==="
           for k in CONFIG_NET_ACT_BPF CONFIG_BPF_STREAM_PARSER CONFIG_NET_SOCK_MSG \
                    CONFIG_BPF_SYSCALL CONFIG_CGROUP_BPF CONFIG_MODVERSIONS \
@@ -110,7 +111,13 @@ jobs:
         working-directory: kernel
         run: |
           set -o pipefail
+          # 关键：必须同时给 CROSS_COMPILE。内核 Makefile 里
+          #   CLANG_TRIPLE ?= $(CROSS_COMPILE)      (Makefile:558-560)
+          # 只有在 CROSS_COMPILE 非空时才会加上 --target=aarch64-linux-gnu。
+          # 只给 LLVM=1 的话 clang 会按宿主 x86_64 编 ARM64 代码，
+          # 报 "unknown register name 'x0' in asm"。
           make -j"$(nproc)" O=out ARCH=$ARCH LLVM=1 LLVM_IAS=1 \
+               CROSS_COMPILE=aarch64-linux-gnu- \
                KCFLAGS="-Wno-error=enum-compare -Wno-error=compare-distinct-pointer-types -Wno-error=strict-prototypes" \
                Image 2>&1 | tee build.log
           echo "=== 编译结束，检查产物 ==="
@@ -121,7 +128,8 @@ jobs:
         working-directory: kernel
         continue-on-error: true
         run: |
-          make -j"$(nproc)" O=out ARCH=$ARCH LLVM=1 LLVM_IAS=1 dtbs 2>&1 | tee dtb.log
+          make -j"$(nproc)" O=out ARCH=$ARCH LLVM=1 LLVM_IAS=1 \
+               CROSS_COMPILE=aarch64-linux-gnu- dtbs 2>&1 | tee dtb.log
           echo "=== 与 2h10 相关的 dtb ==="
           find out/arch/arm64/boot/dts -name '*2h10*' -o -name '*qogirn6*' | head -20
 
