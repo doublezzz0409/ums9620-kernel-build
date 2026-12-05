@@ -165,6 +165,12 @@ jobs:
           #   CHIPONE_V3 / GCORE_TS_V3 / SITRONIX_INCELL 本来就 default n，
           #   显式关掉是防止 olddefconfig 或别的 select 把它们打开；
           #   它们都要各自的板级头，peony 下没有，打开会直接编译报错。
+          # 【第 9b 轮：指纹两项关闭】
+          # 第 9 轮已查明：goodix/gf_spi.c 缺 USE_SPI_BUS 宏，gf_probe/gf_remove/
+          # gf_driver 三处签名整块消失，编译直接语法错误。而简单加 -DUSE_SPI_BUS
+          # 会引出 mt_spi_enable_master_clk / mt_spi_disable_master_clk 未定义
+          # （MTK 专属 API，展锐平台没有，全树只有 extern 声明）。
+          # 所以指纹单独留到 9c 轮解决，本轮只回答"触摸能不能编"。
           ./scripts/config --file out/.config \
             -e VENDOR_COMMON_COMPILE \
             -m TOUCHSCREEN_VENDOR_V2 \
@@ -176,8 +182,8 @@ jobs:
             -d TOUCHSCREEN_GCORE_TS_V3 \
             -d TOUCHSCREEN_SITRONIX_INCELL \
             -m MALI_MIDGARD \
-            -m ZTE_PLATFORM_FINGERPRINT \
-            -e PLATFORM_FINGERPRINT_GOODIX
+            -d ZTE_PLATFORM_FINGERPRINT \
+            -d PLATFORM_FINGERPRINT_GOODIX
 
           make O=out ARCH=$ARCH LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
           echo "=== 确认已关闭 ==="
@@ -214,10 +220,14 @@ jobs:
           # 硬闸门：这几个没开成，后面 40 分钟的编译一定白跑，直接失败退出。
           # 注意 scripts/config -e/-m 拼错符号名是「静默成功」的，这段 grep 是唯一防线。
           MISSING=0
+          # 第 9b 轮：指纹两项已关闭，不再列入必开项。
           for k in CONFIG_VENDOR_COMMON_COMPILE CONFIG_TOUCHSCREEN_VENDOR_V2 \
-                   CONFIG_TOUCHSCREEN_OMNIVISION_TCM CONFIG_TOUCHSCREEN_OMNIVISION_TCM_SPI \
-                   CONFIG_ZTE_PLATFORM_FINGERPRINT CONFIG_PLATFORM_FINGERPRINT_GOODIX; do
+                   CONFIG_TOUCHSCREEN_OMNIVISION_TCM CONFIG_TOUCHSCREEN_OMNIVISION_TCM_SPI; do
             grep -qE "^$k=[ym]$" out/.config || { echo "!! 缺失或未开启: $k"; MISSING=1; }
+          done
+          # 反向检查：指纹必须保持关闭，否则第 9 轮那个 gf_spi.c 错误会重演。
+          for k in CONFIG_ZTE_PLATFORM_FINGERPRINT CONFIG_PLATFORM_FINGERPRINT_GOODIX; do
+            grep -qE "^$k=[ym]$" out/.config && { echo "!! 应关闭却开着: $k"; MISSING=1; }
           done
           grep -qE '^CONFIG_TOUCHSCREEN_BOARD_NAME="peony"$' out/.config \
             || { echo "!! TOUCHSCREEN_BOARD_NAME 不是 \"peony\"（--set-str 没生效？）"; MISSING=1; }
@@ -316,11 +326,11 @@ jobs:
           # ===== 第 9 轮专属验收 =====
           # 目的：不让「编译成功但目标模块没出来」显示成绿勾。
           # 第 8 轮基线 152，第 9 轮预期 154（+zte_tpd +zte_fp）。
-          echo "=== 第 9 轮专属验收 ==="
+          echo "=== 第 9b 轮专属验收 ==="
           KO_TOTAL=$(find out -name '*.ko' | wc -l)
-          echo ".ko 总数: $KO_TOTAL （第 8 轮基线 152，本轮预期 154）"
+          echo ".ko 总数: $KO_TOTAL （第 8 轮基线 152，本轮预期 153 = 152 + zte_tpd.ko）"
           VERIFY_FAIL=0
-          for m in zte_tpd zte_fp mali_kbase; do
+          for m in zte_tpd mali_kbase; do
             f=$(find out -name "$m.ko" | head -1 || true)
             if [ -n "$f" ]; then
               echo "OK       $m.ko  $(stat -c%s "$f") B  ${f#out/}"
@@ -338,7 +348,7 @@ jobs:
           echo "=== 本轮新增的 .ko（相对第 8 轮基线）==="
           find out -name '*.ko' | sed 's|.*/||' | sort > /tmp/ko_now.txt
           echo "总数 $KO_TOTAL"
-          echo "=== 第 9 轮验收结论: $([ "$VERIFY_FAIL" = 0 ] && echo 通过 || echo 有缺失) ==="
+          echo "=== 第 9b 轮验收结论: $([ "$VERIFY_FAIL" = 0 ] && echo 通过 || echo 有缺失) ==="
 
           exit $RC
 
