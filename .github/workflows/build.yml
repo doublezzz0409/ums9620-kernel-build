@@ -1,0 +1,171 @@
+name: Build UMS9620 5.4 kernel (Image only)
+
+# 目的：只回答一个问题 —— 这份 5.4 源码能不能编出 arm64 的 Image。
+# 不打包 boot.img，不刷机，不碰设备。编出来就上传，编不出来就留日志。
+
+on:
+  workflow_dispatch:
+    inputs:
+      defconfig:
+        description: 'defconfig 名称（不带 _defconfig 后缀）'
+        required: false
+        default: 'sprd_qogirn6pro_defconfig'
+      kernel_repo:
+        description: '内核源码仓库'
+        required: false
+        default: 'https://github.com/weikaizhi4/android_kernel_ums9620.git'
+      kernel_ref:
+        description: '分支/标签'
+        required: false
+        default: 'master'
+
+env:
+  ARCH: arm64
+  KERNEL_REPO: ${{ github.event.inputs.kernel_repo || 'https://github.com/weikaizhi4/android_kernel_ums9620.git' }}
+  KERNEL_REF: ${{ github.event.inputs.kernel_ref || 'master' }}
+  DEFCONFIG: ${{ github.event.inputs.defconfig || 'sprd_qogirn6pro_defconfig' }}
+
+jobs:
+  build:
+    name: Build Image
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+
+    steps:
+      - name: 显示参数
+        run: |
+          echo "仓库   : $KERNEL_REPO"
+          echo "分支   : $KERNEL_REF"
+          echo "配置   : $DEFCONFIG"
+          echo "架构   : $ARCH"
+          echo "CPU    : $(nproc)"
+          df -h /
+
+      - name: 腾出磁盘空间
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
+          sudo apt-get clean
+          df -h /
+
+      - name: 安装编译依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            build-essential bc flex bison libssl-dev libelf-dev \
+            cpio rsync zip unzip python3 xz-utils ccache
+          echo "=== 版本 ==="
+          clang --version | head -2 || echo "系统无 clang（下面会装 LLVM）"
+          make --version | head -1
+
+      - name: 安装 LLVM 工具链
+        run: |
+          # 用作者 workflow 里指定的版本，保持一致
+          wget -q https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-Linux-X64.tar.xz
+          mkdir -p "$HOME/llvm"
+          tar -xf LLVM-19.1.7-Linux-X64.tar.xz -C "$HOME/llvm" --strip-components=1
+          echo "$HOME/llvm/bin" >> $GITHUB_PATH
+          "$HOME/llvm/bin/clang" --version | head -2
+
+      - name: 拉取内核源码
+        run: |
+          # drivers/kernelsu 是指向 ../KernelSU/kernel 的符号链接，
+          # 而 drivers/Kconfig 无条件 source 它 —— 不拉子模块会在配置阶段直接失败。
+          git clone --depth=1 --branch "$KERNEL_REF" \
+                    --recurse-submodules --shallow-submodules "$KERNEL_REPO" kernel
+          cd kernel
+          echo "=== HEAD ==="
+          git log -1 --format='%H %ad %s' --date=short
+          echo "=== 内核版本 ==="
+          head -5 Makefile
+          echo "=== 子模块状态 ==="
+          git submodule status || true
+          ls -l drivers/kernelsu/Kconfig || echo "!! kernelsu 子模块缺失"
+          echo "=== 确认 defconfig 存在 ==="
+          ls -l arch/arm64/configs/"$DEFCONFIG" || {
+            echo "!! 找不到 $DEFCONFIG，列出可用的："
+            ls arch/arm64/configs/ | grep -i sprd
+            exit 1
+          }
+
+      - name: 生成配置
+        working-directory: kernel
+        run: |
+          mkdir -p out
+          make O=out ARCH=$ARCH LLVM=1 LLVM_IAS=1 "$DEFCONFIG"
+          echo "=== 关键配置实测值 ==="
+          for k in CONFIG_NET_ACT_BPF CONFIG_BPF_STREAM_PARSER CONFIG_NET_SOCK_MSG \
+                   CONFIG_BPF_SYSCALL CONFIG_CGROUP_BPF CONFIG_MODVERSIONS \
+                   CONFIG_EROFS_FS CONFIG_DM_USER CONFIG_USERFAULTFD \
+                   CONFIG_ANDROID_PARANOID_NETWORK CONFIG_LOCALVERSION; do
+            printf '%-40s %s\n' "$k" "$(grep -E "^$k=|^# $k is not set" out/.config || echo '(不存在)')"
+          done
+
+      - name: 编译 Image
+        working-directory: kernel
+        run: |
+          set -o pipefail
+          make -j"$(nproc)" O=out ARCH=$ARCH LLVM=1 LLVM_IAS=1 \
+               KCFLAGS="-Wno-error=enum-compare -Wno-error=compare-distinct-pointer-types -Wno-error=strict-prototypes" \
+               Image 2>&1 | tee build.log
+          echo "=== 编译结束，检查产物 ==="
+          ls -l out/arch/arm64/boot/Image
+          file out/arch/arm64/boot/Image
+
+      - name: 编译 DTB
+        working-directory: kernel
+        continue-on-error: true
+        run: |
+          make -j"$(nproc)" O=out ARCH=$ARCH LLVM=1 LLVM_IAS=1 dtbs 2>&1 | tee dtb.log
+          echo "=== 与 2h10 相关的 dtb ==="
+          find out/arch/arm64/boot/dts -name '*2h10*' -o -name '*qogirn6*' | head -20
+
+      - name: 汇总
+        if: always()
+        working-directory: kernel
+        run: |
+          {
+            echo "## 编译结果"
+            echo ""
+            echo "- 仓库: \`$KERNEL_REPO\` @ \`$KERNEL_REF\`"
+            echo "- 配置: \`$DEFCONFIG\`"
+            echo "- 提交: \`$(git log -1 --format='%h %s')\`"
+            echo ""
+            if [ -f out/arch/arm64/boot/Image ]; then
+              echo "### ✅ Image 编出来了"
+              echo '```'
+              ls -l out/arch/arm64/boot/Image
+              file out/arch/arm64/boot/Image
+              echo '```'
+            else
+              echo "### ❌ 没有 Image"
+            fi
+            echo ""
+            echo "### 配置实测"
+            echo '```'
+            for k in CONFIG_NET_ACT_BPF CONFIG_BPF_STREAM_PARSER CONFIG_MODVERSIONS CONFIG_EROFS_FS; do
+              printf '%-34s %s\n' "$k" "$(grep -E "^$k=|^# $k is not set" out/.config || echo '(不存在)')"
+            done
+            echo '```'
+          } >> $GITHUB_STEP_SUMMARY
+
+      - name: 上传日志（失败也有）
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: |
+            kernel/build.log
+            kernel/dtb.log
+            kernel/out/.config
+          if-no-files-found: warn
+
+      - name: 上传 Image（成功才有）
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-image
+          path: |
+            kernel/out/arch/arm64/boot/Image
+            kernel/out/arch/arm64/boot/dts/sprd/*.dtb
+          if-no-files-found: warn
