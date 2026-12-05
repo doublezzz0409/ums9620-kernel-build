@@ -54,7 +54,7 @@ jobs:
           sudo apt-get install -y -qq \
             build-essential bc flex bison libssl-dev libelf-dev \
             cpio rsync zip unzip python3 xz-utils ccache \
-            binutils-aarch64-linux-gnu
+            binutils-aarch64-linux-gnu libc6-dev-i386
           echo "=== 版本 ==="
           clang --version | head -2 || echo "系统无 clang（下面会装 LLVM）"
           make --version | head -1
@@ -99,6 +99,17 @@ jobs:
           rm -f .config .config.old
           mkdir -p out
           make O=out ARCH=$ARCH LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- "$DEFCONFIG"
+
+          # 关掉 UAPI header 自检。
+          # defconfig 第 25 行是 CONFIG_UAPI_HEADER_TEST=y，usr/Makefile:63 里
+          #   subdir-$(CONFIG_UAPI_HEADER_TEST) += include
+          # 会把 usr/include 拉进构建，而那里每个 .h 都要跑 HDRTEST，
+          # 用宿主 x86 的 libc 头去验，缺 32 位 libc 就 fatal error。
+          # 这对 Image 毫无用处，直接关掉。
+          ./scripts/config --file out/.config -d UAPI_HEADER_TEST
+          make O=out ARCH=$ARCH LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+          echo "=== 确认已关闭 ==="
+          grep -E "UAPI_HEADER_TEST" out/.config || echo "(已移除)"
           echo "=== 关键配置实测值 ==="
           for k in CONFIG_NET_ACT_BPF CONFIG_BPF_STREAM_PARSER CONFIG_NET_SOCK_MSG \
                    CONFIG_BPF_SYSCALL CONFIG_CGROUP_BPF CONFIG_MODVERSIONS \
@@ -112,6 +123,11 @@ jobs:
         run: |
           set -o pipefail
           # 关键：必须同时给 CROSS_COMPILE。内核 Makefile 里
+          #   CLANG_TRIPLE ?= $(CROSS_COMPILE)      (Makefile:558-560)
+          # 只有在 CROSS_COMPILE 非空时才会加上 --target=aarch64-linux-gnu。
+          # 只给 LLVM=1 的话 clang 会按宿主 x86_64 编 ARM64 代码，
+          # 报 "unknown register name 'x0' in asm"。
+          # 注意：必须同时给 CROSS_COMPILE。内核 Makefile 里
           #   CLANG_TRIPLE ?= $(CROSS_COMPILE)      (Makefile:558-560)
           # 只有在 CROSS_COMPILE 非空时才会加上 --target=aarch64-linux-gnu。
           # 只给 LLVM=1 的话 clang 会按宿主 x86_64 编 ARM64 代码，
