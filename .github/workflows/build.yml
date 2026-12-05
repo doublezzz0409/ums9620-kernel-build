@@ -108,6 +108,17 @@ jobs:
           # 这对 Image 毫无用处，直接关掉。
           ./scripts/config --file out/.config -d UAPI_HEADER_TEST
 
+          # 关掉调试符号。defconfig 里是：
+          #   CONFIG_DEBUG_INFO=y
+          #   CONFIG_DEBUG_INFO_DWARF4=y
+          # arm64 全量 DWARF4 调试信息会让 out/ 涨到 10-15 GB，
+          # 而 GitHub 免费 runner 可用磁盘约 14 GB。
+          # 第 5 轮跑了 80 分钟无日志无 artifact 被杀，最可能就是磁盘写满。
+          # 我们要的是能启动的 Image，调试符号对刷机没有用处。
+          ./scripts/config --file out/.config \
+            -d DEBUG_INFO -d DEBUG_INFO_DWARF4 -d DEBUG_INFO_DWARF5 \
+            -d GDB_SCRIPTS 2>/dev/null || true
+
           # 关掉 KernelSU / BakaSU。
           # ReSukiSU 的 Kconfig 里 `config KSU` 是 `default y`，所以默认就会编。
           # 而它的 Kbuild 会算 KERNEL_TYPE：5.4 -> GKI 1.0，
@@ -143,13 +154,31 @@ jobs:
           # 只有在 CROSS_COMPILE 非空时才会加上 --target=aarch64-linux-gnu。
           # 只给 LLVM=1 的话 clang 会按宿主 x86_64 编 ARM64 代码，
           # 报 "unknown register name 'x0' in asm"。
+          # 后台每 60 秒记录一次磁盘余量，用于诊断是否被磁盘写满杀掉
+          (
+            for i in $(seq 1 130); do
+              echo "[$(date -u +%H:%M:%S)] disk: $(df -h / | tail -1 | awk '{print $4" free ("$5" used)"}')  out: $(du -sh out 2>/dev/null | cut -f1)"
+              sleep 60
+            done
+          ) > diskwatch.log 2>&1 &
+          WATCH_PID=$!
+
           make -j"$(nproc)" O=out ARCH=$ARCH LLVM=1 LLVM_IAS=1 \
                CROSS_COMPILE=aarch64-linux-gnu- \
                KCFLAGS="-Wno-error=enum-compare -Wno-error=compare-distinct-pointer-types -Wno-error=strict-prototypes" \
                Image 2>&1 | tee build.log
-          echo "=== 编译结束，检查产物 ==="
-          ls -l out/arch/arm64/boot/Image
-          file out/arch/arm64/boot/Image
+          RC=$?
+          kill $WATCH_PID 2>/dev/null || true
+
+          echo "=== 编译退出码: $RC ==="
+          echo "=== 磁盘使用记录（尾部）==="
+          tail -20 diskwatch.log
+          df -h /
+          du -sh out 2>/dev/null
+          echo "=== 检查产物 ==="
+          ls -l out/arch/arm64/boot/Image || echo "!! 没有 Image"
+          file out/arch/arm64/boot/Image 2>/dev/null || true
+          exit $RC
 
       - name: 编译 DTB
         working-directory: kernel
@@ -196,6 +225,7 @@ jobs:
           name: build-log
           path: |
             kernel/build.log
+            kernel/diskwatch.log
             kernel/dtb.log
             kernel/out/.config
           if-no-files-found: warn
