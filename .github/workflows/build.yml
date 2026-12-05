@@ -248,6 +248,23 @@ jobs:
             -e SPRD_GPU_COOLING_DEVICE \
             -e SPRD_THERMAL
 
+          # ===== 第 10b 轮：把 trusty 全家恢复成原厂的内建形态 =====
+          # 原厂 4.14 device-kconfig.txt:4412-4415 四项全是 =y：
+          #     CONFIG_TRUSTY=y  CONFIG_TRUSTY_LOG=y
+          #     CONFIG_TRUSTY_VIRTIO=y  CONFIG_TRUSTY_VIRTIO_IPC=y
+          # 10a 已把 TRUSTY 做成 y，TRUSTY_LOG 无 prompt 自动跟随成 y。
+          # 本轮只补这两个，它们都有 prompt（tristate "..."），不会被静默重算。
+          #
+          # 【依赖顺序】TRUSTY_VIRTIO_IPC depends on TRUSTY_VIRTIO（Kconfig 原文），
+          #   两个必须同一轮一起设成 =y，否则 olddefconfig 会把 IPC 降回 m。
+          #
+          # 【不加 SPRD_TSHM / TRUSTY_TUI】
+          #   原厂 SPRD_TSHM 是 `# ... is not set`，TRUSTY_TUI 符号在 4.14 根本不存在。
+          #   这两个是"新增功能"而不是"恢复原厂"，没有先例，单独另议。
+          ./scripts/config --file out/.config \
+            -e TRUSTY_VIRTIO \
+            -e TRUSTY_VIRTIO_IPC
+
           make O=out ARCH=$ARCH LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
           echo "=== 确认已关闭 ==="
           grep -E "UAPI_HEADER_TEST|CONFIG_KSU" out/.config || echo "(已移除)"
@@ -307,6 +324,20 @@ jobs:
           # 这一轮的结论（"=y 能不能编"）就整个作废，必须当场拦住。
           echo "=== 第 10a 轮：三项必须内建 ==="
           for k in CONFIG_TRUSTY CONFIG_SPRD_GPU_COOLING_DEVICE CONFIG_SPRD_THERMAL; do
+            if grep -qE "^$k=y$" out/.config; then
+              echo "OK   $k=y（内建）"
+            else
+              echo "!!   $k 不是 =y：$(grep -E "^$k=|^# $k is not set" out/.config || echo '(不存在)')"
+              MISSING=1
+            fi
+          done
+
+          # ===== 第 10b 轮闸门：五项必须都是真正的 =y =====
+          # 严格 ^CONFIG_X=y$：TRUSTY_VIRTIO_IPC 若因 TRUSTY_VIRTIO 没设上而被降级，
+          # 这里会当场拦住，不浪费后面 20 分钟编译。
+          echo "=== 第 10b 轮：五项必须内建 ==="
+          for k in CONFIG_TRUSTY CONFIG_TRUSTY_VIRTIO CONFIG_TRUSTY_VIRTIO_IPC \
+                   CONFIG_SPRD_GPU_COOLING_DEVICE CONFIG_SPRD_THERMAL; do
             if grep -qE "^$k=y$" out/.config; then
               echo "OK   $k=y（内建）"
             else
@@ -434,22 +465,19 @@ jobs:
           ANY=$(find out -name '*.ko' | head -1 || true)
           [ -n "$ANY" ] && modinfo "$ANY" 2>/dev/null | grep vermagic
 
-          # ===== 第 10a 轮专属验收 =====
-          # 这一轮看的是「消失」，不是「新增」。
-          # 9c 基线 154；三项改 =y 后：
-          #   必然消失 5 个：trusty / trusty-irq / trusty-pm（CONFIG_TRUSTY 门控）
-          #                  sprd_gpu_cooling / sprd_thermal（各自门控）
-          #   可能消失 1 个：trusty-log —— CONFIG_TRUSTY_LOG 是无 prompt 的 tristate
-          #                  （default y），olddefconfig 会重算，很可能跟着变 y
-          #   → 预期 149，若 TRUSTY_LOG 也被重算成 y 则是 148。两者都算通过。
-          echo "=== 第 10a 轮专属验收 ==="
+          # ===== 第 10b 轮专属验收 =====
+          # 10a 基线 148（154 − 6）。
+          # 本轮把 TRUSTY_VIRTIO / TRUSTY_VIRTIO_IPC 改 =y，预期再少 2 个 → 146。
+          # 判「减法」，不判总数（TRUSTY_LOG 那种无 prompt 自动跟随的情况已排除，
+          # 这两个都有 prompt，但总数仍只作参考）。
+          echo "=== 第 10b 轮专属验收 ==="
           KO_TOTAL=$(find out -name '*.ko' | wc -l)
-          echo ".ko 总数: $KO_TOTAL （9c 基线 154；预期 149，若 TRUSTY_LOG 转 y 则 148）"
+          echo ".ko 总数: $KO_TOTAL （10a 基线 148；预期 146 = 148 − 2）"
           VERIFY_FAIL=0
 
-          # --- 1) 必须消失的 5 个 ---
+          # --- 1) 必须消失的 2 个 ---
           echo "--- 必须消失（内建后不再产 .ko）---"
-          for m in trusty trusty-irq trusty-pm sprd_gpu_cooling sprd_thermal; do
+          for m in trusty-virtio trusty-ipc; do
             f=$(find out -name "$m.ko" | head -1 || true)
             if [ -z "$f" ]; then
               echo "OK       没有 $m.ko"
@@ -459,20 +487,9 @@ jobs:
             fi
           done
 
-          # --- 1b) trusty-log：两种结果都正常，只报不定 ---
-          # CONFIG_TRUSTY_LOG 是无 prompt 的 tristate（default y），用户设不了值，
-          # olddefconfig 按 default 重算 → TRUSTY=y 之后它很可能也是 y。
-          if [ -n "$(find out -name 'trusty-log.ko' | head -1 || true)" ]; then
-            echo "INFO     trusty-log.ko 仍在（TRUSTY_LOG 保持 m → 总数应为 149）"
-          else
-            echo "INFO     trusty-log.ko 也消失了（TRUSTY_LOG 被重算成 y → 总数应为 148）"
-          fi
-
-          # --- 2) 必须仍在的 6 个 ---
-          # 它们是各自独立的 tristate，defconfig 里显式 =m，本轮没动它们。
-          echo "--- 必须仍在（各自开关，本轮未动）---"
-          for m in trusty-virtio trusty-ipc trusty-tui sprd_shm \
-                   sprd_thermal_r5p0 sprd_npu_cooling; do
+          # --- 2) 必须仍在的（本轮没动的）---
+          echo "--- 必须仍在（本轮未动）---"
+          for m in trusty-tui sprd_shm sprd_thermal_r5p0 sprd_npu_cooling; do
             f=$(find out -name "$m.ko" | head -1 || true)
             if [ -n "$f" ]; then
               echo "OK       $m.ko 仍存在"
@@ -482,50 +499,76 @@ jobs:
             fi
           done
 
-          # --- 3) 三件老目标必须还在 ---
+          # --- 3) 老目标必须保住 ---
           echo "--- 前几轮成果必须保住 ---"
-          for m in zte_tpd zte_fp mali_kbase; do
+          for m in zte_tpd zte_fp mali_kbase ion_cma_heap ion_ipc_trusty; do
             f=$(find out -name "$m.ko" | head -1 || true)
             if [ -n "$f" ]; then
               echo "OK       $m.ko  $(stat -c%s "$f") B  ${f#out/}"
-              modinfo "$f" 2>/dev/null | grep -E "^vermagic|^depends" || true
             else
               echo "MISSING  $m.ko"
               VERIFY_FAIL=1
             fi
           done
 
-          # --- 4) 本轮的核心奖品：mali 的 depends 是否变空 ---
-          # 9c 时是 depends: sprd_gpu_cooling,trusty（两个模块硬依赖）。
-          # 这两个都改内建后，depends 应该变空。
-          # 若 Image 编出来了、但 depends 仍有内容 → 还有第三个依赖没查到，要报上去。
-          echo "--- 核心判据：mali_kbase 的 depends ---"
+          # --- 4) 核心判据 A：mali_kbase 的 depends 仍为空 ---
+          echo "--- 核心判据 A：mali_kbase 的 depends ---"
           MK=$(find out -name 'mali_kbase.ko' | head -1 || true)
           if [ -n "$MK" ]; then
             DEP=$(modinfo "$MK" 2>/dev/null | sed -n 's/^depends:[[:space:]]*//p')
-            echo "depends: [${DEP}]"
-            case "$DEP" in
-              "")       echo "OK       depends 为空 —— 方案 A 解开了 GPU 的依赖死结" ;;
-              *trusty*|*sprd_gpu_cooling*)
-                        echo "!!       depends 仍含 trusty/sprd_gpu_cooling —— 内建没生效"
+            echo "mali_kbase depends: [${DEP}]"
+            if [ -z "$DEP" ]; then
+              echo "OK       depends 仍为空（10a 的成果保住了）"
+            else
+              echo "!!       depends 变了：[${DEP}] —— 上报"
+              VERIFY_FAIL=1
+            fi
+          fi
+
+          # --- 5) 核心判据 B：ion_ipc_trusty 的 depends 应变空 ---
+          # 它是本轮唯一的「天然对照组」：配置没动过，但它的依赖源从 trusty-ipc.ko
+          # 变成了 vmlinux。9 个 tipc_* 符号全是 EXPORT_SYMBOL（非 GPL）。
+          echo "--- 核心判据 B：ion_ipc_trusty 的 depends（对照组）---"
+          IT=$(find out -name 'ion_ipc_trusty.ko' | head -1 || true)
+          if [ -n "$IT" ]; then
+            DEP2=$(modinfo "$IT" 2>/dev/null | sed -n 's/^depends:[[:space:]]*//p')
+            echo "ion_ipc_trusty depends: [${DEP2}]"
+            case "$DEP2" in
+              "")       echo "OK       depends 变空 —— 符号确实改由 vmlinux 提供（10b 最强证据）" ;;
+              *trusty*) echo "!!       depends 仍含 trusty-ipc —— TRUSTY_VIRTIO_IPC=y 没生效"
                         VERIFY_FAIL=1 ;;
-              *)        echo "!!       depends 里还有第三个依赖：[${DEP}] —— 需上报查证"
-                        VERIFY_FAIL=1 ;;
+              *)        echo "INFO     depends 是 [${DEP2}]（不含 trusty-ipc，但也不为空，需看上下文）" ;;
             esac
           fi
 
-          # --- 5) 触摸/指纹链没有被连带破坏 ---
-          if [ -z "$(find out -name 'omnivision_tcm.ko' | head -1 || true)" ]; then
-            echo "OK       没有 omnivision_tcm.ko（符合预期，OmniVision 链进 zte_tpd）"
-          else
-            echo "WARN     出现了 omnivision_tcm.ko —— touchscreen_v2/Makefile 可能被改过"
+          # --- 6) 对照组反面：ion_cma_heap 的 depends 应仍是 ion_ipc_trusty（不变）---
+          echo "--- 对照判据 C：ion_cma_heap 的 depends（应不变）---"
+          IC=$(find out -name 'ion_cma_heap.ko' | head -1 || true)
+          if [ -n "$IC" ]; then
+            DEP3=$(modinfo "$IC" 2>/dev/null | sed -n 's/^depends:[[:space:]]*//p')
+            echo "ion_cma_heap depends: [${DEP3}]"
+            case "$DEP3" in
+              *ion_ipc_trusty*) echo "OK       仍依赖 ion_ipc_trusty（模块间依赖没被破坏）" ;;
+              "")               echo "!!       变成空了 —— 不该变，上报" ; VERIFY_FAIL=1 ;;
+              *)                echo "INFO     是 [${DEP3}]，需看上下文" ;;
+            esac
           fi
+
+          # --- 7) 依赖全景（本轮新增，以后每轮都带）---
+          # 三个理由：① 看 trusty-ipc 还被谁依赖 ② 确认 ion 两个的实际情况
+          #           ③ 盘点第 10 轮 BSP 模块会缺哪些符号
+          echo "=== 所有 depends 非空的 .ko（依赖全景）==="
+          for f in $(find out -name '*.ko' | sort); do
+            d=$(modinfo "$f" 2>/dev/null | sed -n 's/^depends:[[:space:]]*//p')
+            [ -n "$d" ] && printf '%-42s %s\n' "$(basename "$f")" "$d"
+          done
+          echo "=== 依赖全景结束 ==="
 
           echo "=== 本轮 .ko 完整列表 ==="
           find out -name '*.ko' | sed 's|.*/||' | sort
           echo "总数 $KO_TOTAL"
-          echo "=== 第 10a 轮验收结论: $([ "$VERIFY_FAIL" = 0 ] && echo 通过 || echo 有缺失/异常) ==="
-          echo "（注意：本步判定的是「内建是否生效」；Image 本身能不能编出来看第 8 步的结果）"
+          echo "=== 第 10b 轮验收结论: $([ "$VERIFY_FAIL" = 0 ] && echo 通过 || echo 有缺失/异常) ==="
+          echo "（本步判定「内建是否生效」；Image 能不能编看第 8 步）"
 
           exit $RC
 
