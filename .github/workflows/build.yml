@@ -208,6 +208,46 @@ jobs:
             -m ZTE_PLATFORM_FINGERPRINT \
             -e PLATFORM_FINGERPRINT_GOODIX
 
+          # ===== 第 10a 轮：验证方案 A（=y 内建）在 5.4 上编不编得过 =====
+          #
+          # 【这一轮只回答一个问题】
+          #   「原厂 =y、我们 =m、rc 里又没 insmod」的那批模块，
+          #   改成 =y 内建，5.4 内核能不能编出来？
+          #   编出来 → 方案 A 可行，用户的方案选择题保留 A。
+          #   编不出来 → 方案 A 在 5.4 上走不通，选择题少一个选项。这同样是有价值的结果。
+          #   所以：编不出来就如实报，**不许改源码、不许加 -Wno-error 硬压**。
+          #
+          # 【为什么只挑这三项】
+          #   - TRUSTY               → mali_kbase.ko 的硬依赖之一，也是最大的一块
+          #   - SPRD_GPU_COOLING_DEVICE → mali_kbase.ko 的另一个硬依赖
+          #   - SPRD_THERMAL         → 同族里最独立的一个，用来探热管理这块能不能内建
+          #   其余同类（TRUSTY_LOG / TRUSTY_VIRTIO / TRUSTY_VIRTIO_IPC / SPRD_TSHM /
+          #   TRUSTY_TUI / SPRD_THERMAL_R5P0 / SPRD_CPU_COOLING / ...）**本轮不动**，
+          #   它们是各自独立的 tristate，不会跟着这三项一起变。
+          #
+          # 【不要 -e SPRD_SIPC】
+          #   Kconfig: depends on SPRD_MBOX || UNISOC_MAILBOX，而 defconfig 里
+          #   UNISOC_MAILBOX=m。依赖是 m 时被依赖项最高只能 m，
+          #   olddefconfig 会把 =y 静默降级回 =m → 闸门必挂、白跑一轮。
+          #   SPRD_SIPC 留给方案 B（改 rc）解决。
+          #
+          # 【TRUSTY 的连带范围：只有 3 个 .ko】
+          #   drivers/trusty/Makefile 里 obj-$(CONFIG_TRUSTY) 只管三行：
+          #     trusty.o（= trusty-core.o + trusty-mem.o）、trusty-irq.o、trusty-pm.o
+          #   其余 5 个（trusty-log / trusty-virtio / trusty-ipc / sprd_shm / trusty-tui）
+          #   各由自己的开关门控，defconfig 里都显式写着 =m，不会跟着变。
+          #
+          # 【TRUSTY_LOG 可能被 olddefconfig 重算成 y】
+          #   它在 Kconfig 里是**无 prompt** 的 tristate（depends on TRUSTY + default y），
+          #   无 prompt 的符号用户设不了值，olddefconfig 会按 default 重算。
+          #   所以 TRUSTY=y 之后它很可能是 y，而不是现在的 m。
+          #   → 这一轮 .ko 总数可能是 148（154−6）而不是 149。两种都算正常，
+          #     闸门不强制它，只在下面打印实际值。
+          ./scripts/config --file out/.config \
+            -e TRUSTY \
+            -e SPRD_GPU_COOLING_DEVICE \
+            -e SPRD_THERMAL
+
           make O=out ARCH=$ARCH LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
           echo "=== 确认已关闭 ==="
           grep -E "UAPI_HEADER_TEST|CONFIG_KSU" out/.config || echo "(已移除)"
@@ -261,6 +301,35 @@ jobs:
           done
           grep -qE '^CONFIG_TOUCHSCREEN_BOARD_NAME="peony"$' out/.config \
             || { echo "!! TOUCHSCREEN_BOARD_NAME 不是 \"peony\"（--set-str 没生效？）"; MISSING=1; }
+
+          # ===== 第 10a 轮闸门：这三项必须是真正的 =y，不能是被降级的 =m =====
+          # 用 ^CONFIG_X=y$ 而不是 [ym]：被 olddefconfig 降级成 m 的话，
+          # 这一轮的结论（"=y 能不能编"）就整个作废，必须当场拦住。
+          echo "=== 第 10a 轮：三项必须内建 ==="
+          for k in CONFIG_TRUSTY CONFIG_SPRD_GPU_COOLING_DEVICE CONFIG_SPRD_THERMAL; do
+            if grep -qE "^$k=y$" out/.config; then
+              echo "OK   $k=y（内建）"
+            else
+              echo "!!   $k 不是 =y：$(grep -E "^$k=|^# $k is not set" out/.config || echo '(不存在)')"
+              MISSING=1
+            fi
+          done
+
+          # 连带符号只打印、不判定。
+          #   TRUSTY_LOG 是无 prompt 的 tristate（default y），olddefconfig 会重算，
+          #   很可能自己变成 y —— 那是 Kconfig 的正常行为，不是错误。
+          #   其余四个各由自己的开关门控，预期保持 =m。
+          echo "=== 第 10a 轮：连带符号实际值（仅供参考，不判定）==="
+          for k in CONFIG_TRUSTY_LOG CONFIG_TRUSTY_VIRTIO CONFIG_TRUSTY_VIRTIO_IPC \
+                   CONFIG_SPRD_TSHM CONFIG_TRUSTY_TUI \
+                   CONFIG_SPRD_THERMAL_R5P0 CONFIG_SPRD_CPU_COOLING \
+                   CONFIG_SPRD_NPU_COOLING_DEVICE CONFIG_SPRD_SOC_THERMAL \
+                   CONFIG_SPRD_UMP96XX_TSENSOR CONFIG_SPRD_DEDICATE_THERMAL \
+                   CONFIG_GENERIC_ADC_THERMAL; do
+            printf '%-34s %s\n' "$k" \
+              "$(grep -E "^$k=|^# $k is not set" out/.config || echo '(不存在)')"
+          done
+
           if [ "$MISSING" != 0 ]; then
             echo "=== 配置未就绪，中止（不浪费编译时间）==="
             exit 1
@@ -271,6 +340,9 @@ jobs:
         working-directory: kernel
         run: |
           set -o pipefail
+          # 同 modules 步：`bash -e` 下 make 一失败脚本就退出，后面的诊断全丢。
+          # 这一轮 Image 能不能编出来是核心结论，绝不能因为少了诊断而判不清。
+          set +e
           # 关键：必须同时给 CROSS_COMPILE。内核 Makefile:558-560 是
           #   CLANG_TRIPLE ?= $(CROSS_COMPILE)
           # 只有 CROSS_COMPILE 非空才会加 --target=aarch64-linux-gnu，
@@ -310,6 +382,15 @@ jobs:
           # 第 9 轮加 Mali/触摸开关后才能干净地看出差异。
           # 先用和第 6/7 轮 Image 完全相同的 KCFLAGS，不预先加更多 -Wno-error，
           # 否则会掩盖真实问题。挂了再按错误类型决定。
+          #
+          # 【第 10a 轮修正：验收段曾经根本不会执行】
+          #   GitHub Actions 的 `shell: bash` 实际是 `bash -e -o pipefail`。
+          #   所以 `make ... | tee modules.log` 一失败，脚本立刻退出，
+          #   下面 `RC=$?`、`.ko 总数`、验收段全部跳过 —— 第 9 轮就是这样
+          #   丢掉诊断信息的（日志里连 "modules 退出码" 那行都没有）。
+          #   用 set +e + PIPESTATUS 显式接管：make 失败也把验收段跑完，
+          #   最后 exit $RC，失败状态不变。
+          set +e
           (
             for i in $(seq 1 90); do
               echo "[$(date -u +%H:%M:%S)] disk: $(df -h / | tail -1 | awk '{print $4" free"}')  out: $(du -sh out 2>/dev/null | cut -f1)  ko: $(find out -name '*.ko' 2>/dev/null | wc -l)"
@@ -322,7 +403,7 @@ jobs:
                CROSS_COMPILE=aarch64-linux-gnu- \
                KCFLAGS="-Wno-error=enum-compare -Wno-error=compare-distinct-pointer-types -Wno-error=strict-prototypes" \
                modules 2>&1 | tee modules.log
-          RC=$?
+          RC=${PIPESTATUS[0]}
           kill $WATCH_PID 2>/dev/null || true
 
           echo "=== modules 退出码: $RC ==="
@@ -353,13 +434,56 @@ jobs:
           ANY=$(find out -name '*.ko' | head -1 || true)
           [ -n "$ANY" ] && modinfo "$ANY" 2>/dev/null | grep vermagic
 
-          # ===== 第 9 轮专属验收 =====
-          # 目的：不让「编译成功但目标模块没出来」显示成绿勾。
-          # 第 8 轮基线 152，第 9 轮预期 154（+zte_tpd +zte_fp）。
-          echo "=== 第 9c 轮专属验收 ==="
+          # ===== 第 10a 轮专属验收 =====
+          # 这一轮看的是「消失」，不是「新增」。
+          # 9c 基线 154；三项改 =y 后：
+          #   必然消失 5 个：trusty / trusty-irq / trusty-pm（CONFIG_TRUSTY 门控）
+          #                  sprd_gpu_cooling / sprd_thermal（各自门控）
+          #   可能消失 1 个：trusty-log —— CONFIG_TRUSTY_LOG 是无 prompt 的 tristate
+          #                  （default y），olddefconfig 会重算，很可能跟着变 y
+          #   → 预期 149，若 TRUSTY_LOG 也被重算成 y 则是 148。两者都算通过。
+          echo "=== 第 10a 轮专属验收 ==="
           KO_TOTAL=$(find out -name '*.ko' | wc -l)
-          echo ".ko 总数: $KO_TOTAL （第 9b 轮基线 153，本轮预期 154 = 153 + zte_fp.ko）"
+          echo ".ko 总数: $KO_TOTAL （9c 基线 154；预期 149，若 TRUSTY_LOG 转 y 则 148）"
           VERIFY_FAIL=0
+
+          # --- 1) 必须消失的 5 个 ---
+          echo "--- 必须消失（内建后不再产 .ko）---"
+          for m in trusty trusty-irq trusty-pm sprd_gpu_cooling sprd_thermal; do
+            f=$(find out -name "$m.ko" | head -1 || true)
+            if [ -z "$f" ]; then
+              echo "OK       没有 $m.ko"
+            else
+              echo "!!       仍有 $m.ko（${f#out/}）—— =y 没生效？"
+              VERIFY_FAIL=1
+            fi
+          done
+
+          # --- 1b) trusty-log：两种结果都正常，只报不定 ---
+          # CONFIG_TRUSTY_LOG 是无 prompt 的 tristate（default y），用户设不了值，
+          # olddefconfig 按 default 重算 → TRUSTY=y 之后它很可能也是 y。
+          if [ -n "$(find out -name 'trusty-log.ko' | head -1 || true)" ]; then
+            echo "INFO     trusty-log.ko 仍在（TRUSTY_LOG 保持 m → 总数应为 149）"
+          else
+            echo "INFO     trusty-log.ko 也消失了（TRUSTY_LOG 被重算成 y → 总数应为 148）"
+          fi
+
+          # --- 2) 必须仍在的 6 个 ---
+          # 它们是各自独立的 tristate，defconfig 里显式 =m，本轮没动它们。
+          echo "--- 必须仍在（各自开关，本轮未动）---"
+          for m in trusty-virtio trusty-ipc trusty-tui sprd_shm \
+                   sprd_thermal_r5p0 sprd_npu_cooling; do
+            f=$(find out -name "$m.ko" | head -1 || true)
+            if [ -n "$f" ]; then
+              echo "OK       $m.ko 仍存在"
+            else
+              echo "!!       $m.ko 意外消失 —— 报给总设计师，不要自己修"
+              VERIFY_FAIL=1
+            fi
+          done
+
+          # --- 3) 三件老目标必须还在 ---
+          echo "--- 前几轮成果必须保住 ---"
           for m in zte_tpd zte_fp mali_kbase; do
             f=$(find out -name "$m.ko" | head -1 || true)
             if [ -n "$f" ]; then
@@ -370,15 +494,38 @@ jobs:
               VERIFY_FAIL=1
             fi
           done
+
+          # --- 4) 本轮的核心奖品：mali 的 depends 是否变空 ---
+          # 9c 时是 depends: sprd_gpu_cooling,trusty（两个模块硬依赖）。
+          # 这两个都改内建后，depends 应该变空。
+          # 若 Image 编出来了、但 depends 仍有内容 → 还有第三个依赖没查到，要报上去。
+          echo "--- 核心判据：mali_kbase 的 depends ---"
+          MK=$(find out -name 'mali_kbase.ko' | head -1 || true)
+          if [ -n "$MK" ]; then
+            DEP=$(modinfo "$MK" 2>/dev/null | sed -n 's/^depends:[[:space:]]*//p')
+            echo "depends: [${DEP}]"
+            case "$DEP" in
+              "")       echo "OK       depends 为空 —— 方案 A 解开了 GPU 的依赖死结" ;;
+              *trusty*|*sprd_gpu_cooling*)
+                        echo "!!       depends 仍含 trusty/sprd_gpu_cooling —— 内建没生效"
+                        VERIFY_FAIL=1 ;;
+              *)        echo "!!       depends 里还有第三个依赖：[${DEP}] —— 需上报查证"
+                        VERIFY_FAIL=1 ;;
+            esac
+          fi
+
+          # --- 5) 触摸/指纹链没有被连带破坏 ---
           if [ -z "$(find out -name 'omnivision_tcm.ko' | head -1 || true)" ]; then
             echo "OK       没有 omnivision_tcm.ko（符合预期，OmniVision 链进 zte_tpd）"
           else
             echo "WARN     出现了 omnivision_tcm.ko —— touchscreen_v2/Makefile 可能被改过"
           fi
-          echo "=== 本轮新增的 .ko（相对第 8 轮基线）==="
-          find out -name '*.ko' | sed 's|.*/||' | sort > /tmp/ko_now.txt
+
+          echo "=== 本轮 .ko 完整列表 ==="
+          find out -name '*.ko' | sed 's|.*/||' | sort
           echo "总数 $KO_TOTAL"
-          echo "=== 第 9c 轮验收结论: $([ "$VERIFY_FAIL" = 0 ] && echo 通过 || echo 有缺失) ==="
+          echo "=== 第 10a 轮验收结论: $([ "$VERIFY_FAIL" = 0 ] && echo 通过 || echo 有缺失/异常) ==="
+          echo "（注意：本步判定的是「内建是否生效」；Image 本身能不能编出来看第 8 步的结果）"
 
           exit $RC
 
@@ -434,8 +581,12 @@ jobs:
             kernel/out/.config
           if-no-files-found: warn
 
-      - name: 上传 Image（成功才有）
-        if: success()
+      - name: 上传 Image（有就传，不看后续步骤成败）
+        # 原来写的是 if: success()。问题：modules 一挂，job 就不是 success，
+        # 已经编好的 Image 也一起丢掉（第 9 轮就是这样：Image 编出来了却没 artifact）。
+        # 这一轮的核心结论正是「Image 能不能编出来」，更不能丢。
+        # 改成 always()，没有文件时只 warn 不失败。
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: kernel-image
