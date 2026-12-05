@@ -149,25 +149,24 @@ jobs:
                    CONFIG_FTRACE CONFIG_KPROBES CONFIG_PROFILING; do
             printf '%-40s %s\n' "$k" "$(grep -E "^$k=|^# $k is not set" out/.config || echo '(不存在)')"
           done
-          echo "=== =m 模块数 ==="
-          echo "总计: $(grep -c '=m$' out/.config)"
-          echo "SPRD: $(grep '=m$' out/.config | grep -c 'CONFIG_SPRD_')"
+          echo "=== =m 模块数（三种口径）==="
+          echo "总计(=m结尾): $(grep -c '=m$' out/.config)"
+          echo "SPRD前缀(^CONFIG_SPRD_): $(grep -E '^CONFIG_SPRD_.*=m$' out/.config | wc -l)"
+          echo "含SPRD(任意位置): $(grep '=m$' out/.config | grep -c 'SPRD')"
+          echo "=== 全部 =m 列表（供与 defconfig 的 151 条对比）==="
+          grep '=m$' out/.config | sed 's/=m$//' | sort
+          echo "=== Mali / 触摸 相关实际值 ==="
+          grep -E "CONFIG_MALI_MIDGARD|CONFIG_TOUCHSCREEN_VENDOR_V2|CONFIG_TOUCHSCREEN_OMNIVISION|CONFIG_TOUCHSCREEN_BOARD_NAME|CONFIG_PLATFORM_FINGERPRINT" out/.config || echo "(均未设置)"
 
       - name: 编译 Image
         working-directory: kernel
         run: |
           set -o pipefail
-          # 关键：必须同时给 CROSS_COMPILE。内核 Makefile 里
-          #   CLANG_TRIPLE ?= $(CROSS_COMPILE)      (Makefile:558-560)
-          # 只有在 CROSS_COMPILE 非空时才会加上 --target=aarch64-linux-gnu。
-          # 只给 LLVM=1 的话 clang 会按宿主 x86_64 编 ARM64 代码，
-          # 报 "unknown register name 'x0' in asm"。
-          # 注意：必须同时给 CROSS_COMPILE。内核 Makefile 里
-          #   CLANG_TRIPLE ?= $(CROSS_COMPILE)      (Makefile:558-560)
-          # 只有在 CROSS_COMPILE 非空时才会加上 --target=aarch64-linux-gnu。
-          # 只给 LLVM=1 的话 clang 会按宿主 x86_64 编 ARM64 代码，
-          # 报 "unknown register name 'x0' in asm"。
-          # 后台每 60 秒记录一次磁盘余量，用于诊断是否被磁盘写满杀掉
+          # 关键：必须同时给 CROSS_COMPILE。内核 Makefile:558-560 是
+          #   CLANG_TRIPLE ?= $(CROSS_COMPILE)
+          # 只有 CROSS_COMPILE 非空才会加 --target=aarch64-linux-gnu，
+          # 否则 clang 按宿主 x86_64 编 ARM64 汇编，报 unknown register 'x0'。
+          # 后台每 60 秒记录一次磁盘余量
           (
             for i in $(seq 1 130); do
               echo "[$(date -u +%H:%M:%S)] disk: $(df -h / | tail -1 | awk '{print $4" free ("$5" used)"}')  out: $(du -sh out 2>/dev/null | cut -f1)"
@@ -191,6 +190,58 @@ jobs:
           echo "=== 检查产物 ==="
           ls -l out/arch/arm64/boot/Image || echo "!! 没有 Image"
           file out/arch/arm64/boot/Image 2>/dev/null || true
+          exit $RC
+
+      - name: 编译 modules（基线）
+        working-directory: kernel
+        run: |
+          set -o pipefail
+          # 第 8 轮：make modules 基线，不加任何新开关。
+          # 目的：拿到「默认 defconfig 下能编出哪些 .ko」这个基线，
+          # 第 9 轮加 Mali/触摸开关后才能干净地看出差异。
+          # 先用和第 6/7 轮 Image 完全相同的 KCFLAGS，不预先加更多 -Wno-error，
+          # 否则会掩盖真实问题。挂了再按错误类型决定。
+          (
+            for i in $(seq 1 90); do
+              echo "[$(date -u +%H:%M:%S)] disk: $(df -h / | tail -1 | awk '{print $4" free"}')  out: $(du -sh out 2>/dev/null | cut -f1)  ko: $(find out -name '*.ko' 2>/dev/null | wc -l)"
+              sleep 60
+            done
+          ) > modwatch.log 2>&1 &
+          WATCH_PID=$!
+
+          make -j"$(nproc)" O=out ARCH=$ARCH LLVM=1 LLVM_IAS=1 \
+               CROSS_COMPILE=aarch64-linux-gnu- \
+               KCFLAGS="-Wno-error=enum-compare -Wno-error=compare-distinct-pointer-types -Wno-error=strict-prototypes" \
+               modules 2>&1 | tee modules.log
+          RC=$?
+          kill $WATCH_PID 2>/dev/null || true
+
+          echo "=== modules 退出码: $RC ==="
+          tail -20 modwatch.log
+          df -h /
+          du -sh out 2>/dev/null
+
+          echo "=== .ko 总数 ==="
+          find out -name '*.ko' | wc -l
+
+          echo "=== .ko 完整列表 ==="
+          find out -name '*.ko' | sed 's|.*/||' | sort
+
+          echo "=== 重点检查：mali_kbase ==="
+          MK=$(find out -name 'mali_kbase.ko' | head -1)
+          if [ -n "$MK" ]; then
+            ls -l "$MK"
+            modinfo "$MK" 2>/dev/null | head -20 || echo "(modinfo 不可用)"
+            echo "--- strings 平台标识 ---"
+            strings "$MK" 2>/dev/null | grep -iE "qogirn6pro|ums9620|midgard" | head -10
+          else
+            echo "!! 基线未产出 mali_kbase.ko（若 CONFIG_MALI_MIDGARD 不是 =m 则属正常）"
+          fi
+
+          echo "=== vermagic 抽样 ==="
+          ANY=$(find out -name '*.ko' | head -1)
+          [ -n "$ANY" ] && modinfo "$ANY" 2>/dev/null | grep vermagic
+
           exit $RC
 
       - name: 编译 DTB
@@ -238,7 +289,9 @@ jobs:
           name: build-log
           path: |
             kernel/build.log
+            kernel/modules.log
             kernel/diskwatch.log
+            kernel/modwatch.log
             kernel/dtb.log
             kernel/out/.config
           if-no-files-found: warn
