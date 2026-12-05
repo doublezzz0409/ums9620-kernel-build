@@ -319,19 +319,6 @@ jobs:
           grep -qE '^CONFIG_TOUCHSCREEN_BOARD_NAME="peony"$' out/.config \
             || { echo "!! TOUCHSCREEN_BOARD_NAME 不是 \"peony\"（--set-str 没生效？）"; MISSING=1; }
 
-          # ===== 第 10a 轮闸门：这三项必须是真正的 =y，不能是被降级的 =m =====
-          # 用 ^CONFIG_X=y$ 而不是 [ym]：被 olddefconfig 降级成 m 的话，
-          # 这一轮的结论（"=y 能不能编"）就整个作废，必须当场拦住。
-          echo "=== 第 10a 轮：三项必须内建 ==="
-          for k in CONFIG_TRUSTY CONFIG_SPRD_GPU_COOLING_DEVICE CONFIG_SPRD_THERMAL; do
-            if grep -qE "^$k=y$" out/.config; then
-              echo "OK   $k=y（内建）"
-            else
-              echo "!!   $k 不是 =y：$(grep -E "^$k=|^# $k is not set" out/.config || echo '(不存在)')"
-              MISSING=1
-            fi
-          done
-
           # ===== 第 10b 轮闸门：五项必须都是真正的 =y =====
           # 严格 ^CONFIG_X=y$：TRUSTY_VIRTIO_IPC 若因 TRUSTY_VIRTIO 没设上而被降级，
           # 这里会当场拦住，不浪费后面 20 分钟编译。
@@ -550,7 +537,7 @@ jobs:
             case "$DEP3" in
               *ion_ipc_trusty*) echo "OK       仍依赖 ion_ipc_trusty（模块间依赖没被破坏）" ;;
               "")               echo "!!       变成空了 —— 不该变，上报" ; VERIFY_FAIL=1 ;;
-              *)                echo "INFO     是 [${DEP3}]，需看上下文" ;;
+              *)                echo "!!       变成 [${DEP3}] —— 依赖关系被改动，上报" ; VERIFY_FAIL=1 ;;
             esac
           fi
 
