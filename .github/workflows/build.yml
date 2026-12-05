@@ -165,14 +165,37 @@ jobs:
           #   CHIPONE_V3 / GCORE_TS_V3 / SITRONIX_INCELL 本来就 default n，
           #   显式关掉是防止 olddefconfig 或别的 select 把它们打开；
           #   它们都要各自的板级头，peony 下没有，打开会直接编译报错。
-          # 【第 9b 轮：指纹两项关闭】
-          # 第 9 轮已查明：goodix/gf_spi.c 缺 USE_SPI_BUS 宏，gf_probe/gf_remove/
-          # gf_driver 三处签名整块消失，编译直接语法错误。而简单加 -DUSE_SPI_BUS
-          # 会引出 mt_spi_enable_master_clk / mt_spi_disable_master_clk 未定义
-          # （MTK 专属 API，展锐平台没有，全树只有 extern 声明）。
-          # 所以指纹单独留到 9c 轮解决，本轮只回答"触摸能不能编"。
+          # 【第 9c 轮：加 VENDOR_SOC_SPRD_COMPILE，救指纹】
+          #
+          # 9b 已确认触摸能编（153 个 .ko，zte_tpd.ko 496KB，depends 为空）。
+          # 本轮唯一目标：让指纹也编出来。
+          #
+          # 【根因】第 9 轮失败不是"缺宏"，是"展锐分支没开"。
+          #   drivers/vendor/common/fingerprint/goodix/gf_spi.h:138
+          #     #ifdef CONFIG_VENDOR_SOC_SPRD_COMPILE
+          #     #define  USE_PLATFORM_BUS  1      ← 展锐走 platform_driver
+          #     #endif
+          #     #ifdef CONFIG_VENDOR_SOC_MTK_COMPILE
+          #     #define  USE_SPI_BUS   1
+          #     #include <linux/spi/spidev.h>
+          #     extern void mt_spi_enable_master_clk(...);   ← MTK 专属，全树无定义
+          #     #endif
+          #   两个宏都没定义 → gf_probe/gf_remove/gf_driver 签名整块消失。
+          #   走 VENDOR_SOC_SPRD_COMPILE 这条路不碰 mt_spi_*，是原厂设计里就有的。
+          #
+          # 【新增风险】drivers/Makefile:192
+          #   obj-$(CONFIG_VENDOR_SOC_SPRD_COMPILE) += vendor/soc/sprd/
+          #   会带进 3 个 obj-y 文件（board_state / zte_boot_reason / zte_uidip_debug，
+          #   约 1050 行，全内建进 vmlinux，不产 .ko，不影响 154 这个数）。
+          #   已核实 zte_bootreason.c 的 90 处 zlog 引用全在 #ifdef 内，宏未定义则跳过。
+          #
+          # 【为什么 leds/sensor 不受影响】
+          #   虽然 git grep 命中 20 个文件，但 common/leds/ 由 ZTE_BREATHING_LIGHT_LEDS
+          #   门控（未设）、common/sensor/ 的子开关也未设 → 那些 .c 根本不编。
+          #   "命中"不等于"进构建"。
           ./scripts/config --file out/.config \
             -e VENDOR_COMMON_COMPILE \
+            -e VENDOR_SOC_SPRD_COMPILE \
             -m TOUCHSCREEN_VENDOR_V2 \
             -e TOUCHSCREEN_OMNIVISION_TCM \
             -e TOUCHSCREEN_OMNIVISION_TCM_SPI \
@@ -182,8 +205,8 @@ jobs:
             -d TOUCHSCREEN_GCORE_TS_V3 \
             -d TOUCHSCREEN_SITRONIX_INCELL \
             -m MALI_MIDGARD \
-            -d ZTE_PLATFORM_FINGERPRINT \
-            -d PLATFORM_FINGERPRINT_GOODIX
+            -m ZTE_PLATFORM_FINGERPRINT \
+            -e PLATFORM_FINGERPRINT_GOODIX
 
           make O=out ARCH=$ARCH LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
           echo "=== 确认已关闭 ==="
@@ -220,13 +243,20 @@ jobs:
           # 硬闸门：这几个没开成，后面 40 分钟的编译一定白跑，直接失败退出。
           # 注意 scripts/config -e/-m 拼错符号名是「静默成功」的，这段 grep 是唯一防线。
           MISSING=0
-          # 第 9b 轮：指纹两项已关闭，不再列入必开项。
-          for k in CONFIG_VENDOR_COMMON_COMPILE CONFIG_TOUCHSCREEN_VENDOR_V2 \
-                   CONFIG_TOUCHSCREEN_OMNIVISION_TCM CONFIG_TOUCHSCREEN_OMNIVISION_TCM_SPI; do
+          # 第 9c 轮：指纹加回必开项，VENDOR_SOC_SPRD_COMPILE 是本次根因，必须在里面。
+          for k in CONFIG_VENDOR_COMMON_COMPILE CONFIG_VENDOR_SOC_SPRD_COMPILE \
+                   CONFIG_TOUCHSCREEN_VENDOR_V2 \
+                   CONFIG_TOUCHSCREEN_OMNIVISION_TCM CONFIG_TOUCHSCREEN_OMNIVISION_TCM_SPI \
+                   CONFIG_ZTE_PLATFORM_FINGERPRINT CONFIG_PLATFORM_FINGERPRINT_GOODIX; do
             grep -qE "^$k=[ym]$" out/.config || { echo "!! 缺失或未开启: $k"; MISSING=1; }
           done
-          # 反向检查：指纹必须保持关闭，否则第 9 轮那个 gf_spi.c 错误会重演。
-          for k in CONFIG_ZTE_PLATFORM_FINGERPRINT CONFIG_PLATFORM_FINGERPRINT_GOODIX; do
+          # 反向检查：这四项必须保持关闭。
+          #   I2C 与 SPI 是互斥的固件更新路径，同开会重复定义；
+          #   后三个触摸驱动是 default n，但要防 olddefconfig 或 select 打开它们
+          #   （它们各要自己的板级头，firmware_config/peony/ 下只有 omnivision_config.h）。
+          for k in CONFIG_TOUCHSCREEN_OMNIVISION_TCM_I2C \
+                   CONFIG_TOUCHSCREEN_CHIPONE_V3 CONFIG_TOUCHSCREEN_GCORE_TS_V3 \
+                   CONFIG_TOUCHSCREEN_SITRONIX_INCELL; do
             grep -qE "^$k=[ym]$" out/.config && { echo "!! 应关闭却开着: $k"; MISSING=1; }
           done
           grep -qE '^CONFIG_TOUCHSCREEN_BOARD_NAME="peony"$' out/.config \
@@ -326,11 +356,11 @@ jobs:
           # ===== 第 9 轮专属验收 =====
           # 目的：不让「编译成功但目标模块没出来」显示成绿勾。
           # 第 8 轮基线 152，第 9 轮预期 154（+zte_tpd +zte_fp）。
-          echo "=== 第 9b 轮专属验收 ==="
+          echo "=== 第 9c 轮专属验收 ==="
           KO_TOTAL=$(find out -name '*.ko' | wc -l)
-          echo ".ko 总数: $KO_TOTAL （第 8 轮基线 152，本轮预期 153 = 152 + zte_tpd.ko）"
+          echo ".ko 总数: $KO_TOTAL （第 9b 轮基线 153，本轮预期 154 = 153 + zte_fp.ko）"
           VERIFY_FAIL=0
-          for m in zte_tpd mali_kbase; do
+          for m in zte_tpd zte_fp mali_kbase; do
             f=$(find out -name "$m.ko" | head -1 || true)
             if [ -n "$f" ]; then
               echo "OK       $m.ko  $(stat -c%s "$f") B  ${f#out/}"
@@ -348,7 +378,7 @@ jobs:
           echo "=== 本轮新增的 .ko（相对第 8 轮基线）==="
           find out -name '*.ko' | sed 's|.*/||' | sort > /tmp/ko_now.txt
           echo "总数 $KO_TOTAL"
-          echo "=== 第 9b 轮验收结论: $([ "$VERIFY_FAIL" = 0 ] && echo 通过 || echo 有缺失) ==="
+          echo "=== 第 9c 轮验收结论: $([ "$VERIFY_FAIL" = 0 ] && echo 通过 || echo 有缺失) ==="
 
           exit $RC
 
