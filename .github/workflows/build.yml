@@ -91,6 +91,11 @@ jobs:
       - name: 生成配置
         working-directory: kernel
         run: |
+          # 仓库根自带一个作者提交的旧 .config。
+          # out-of-tree 编译（O=out）会检查源码树是否干净，有这个文件就报
+          # "The source tree is not clean, please run 'make mrproper'"。
+          # 它本来就是过期的（NET_ACT_BPF 等与提交记录不符），删掉即可。
+          rm -f .config .config.old
           mkdir -p out
           make O=out ARCH=$ARCH LLVM=1 LLVM_IAS=1 "$DEFCONFIG"
           echo "=== 关键配置实测值 ==="
