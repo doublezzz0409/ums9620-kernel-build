@@ -289,6 +289,39 @@ jobs:
           ./scripts/config --file out/.config \
             -e ION_SPRD
 
+          # ===== 第 10d-1 轮：把 sipc / mailbox 恢复成原厂的内建形态（只做 2 项）=====
+          # 原厂 4.14 device-kconfig.txt: CONFIG_SPRD_SIPC=y，设备上无 sipc-core.ko。
+          # 我们 defconfig:                CONFIG_SPRD_SIPC=m，sipc-core.ko 编了但没加载。
+          #
+          # 【为什么这两个必须同一轮一起设】
+          #   Kconfig: SPRD_SIPC depends on SPRD_MBOX || UNISOC_MAILBOX
+          #   我们 defconfig 里 SPRD_MBOX 是 not set，UNISOC_MAILBOX 是 =m。
+          #   依赖是 m 时被依赖项最高只能 m，olddefconfig 会把 SPRD_SIPC 静默降级回 m。
+          #   → UNISOC_MAILBOX 必须先 =y，SPRD_SIPC 才能 =y。这是 10a 的教训原文。
+          #
+          # 【不设 SPRD_MODEM_POWER_MANAGER】
+          #   它被 SPRD_SIPC 和 UNISOC_MODEM_LOADER 双重 select（Kconfig 原文），
+          #   设 SPRD_SIPC=y 之后它自动变 y。显式再写一行只会制造"我们设的"的假象。
+          #   select 会无视它的 depends on PM_SLEEP —— 但 PM_SLEEP 我们本来就是 y，无风险。
+          #
+          # 【为什么是 UNISOC_MAILBOX 而不是 SPRD_MBOX】
+          #   两个驱动都在树里，但硬件只认一个：
+          #   DTS ums9620.dtsi:2203  compatible = "unisoc,mailbox"
+          #   对应 drivers/unisoc_platform/mailbox/。SPRD_MBOX（drivers/mailbox/）
+          #   的 compatible 是 "sprd,mailbox"，本机 DTS 里没有这个节点。
+          #
+          # 【UNISOC_MAILBOX 会 select MAILBOX —— 不影响 .ko 总数】
+          #   原厂 4.14 是 # CONFIG_MAILBOX is not set，我们 defconfig 是 =y。
+          #   MAILBOX 是 bool，mailbox.o 编进 vmlinux，不产 .ko；且本来就是 y，
+          #   select 不会新增任何东西。
+          #
+          # 【本轮只做 2 项】10d-2（sipc 其余 7 项 + ipa 4 项 + ims_bridge）等本轮结果。
+          #   不在本轮设 SPRD_IMS_BRIDGE_TRANSIT：Kconfig 原文 "only on orca board"，
+          #   本机是 TYH212U/ARES；且原厂 4.14 根本没这个符号。
+          ./scripts/config --file out/.config \
+            -e UNISOC_MAILBOX \
+            -e SPRD_SIPC
+
           make O=out ARCH=$ARCH LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
           echo "=== 确认已关闭 ==="
           grep -E "UAPI_HEADER_TEST|CONFIG_KSU" out/.config || echo "(已移除)"
@@ -376,6 +409,55 @@ jobs:
                    CONFIG_GENERIC_ADC_THERMAL; do
             printf '%-34s %s\n' "$k" \
               "$(grep -E "^$k=|^# $k is not set" out/.config || echo '(不存在)')"
+          done
+
+          # ===== 第 10d-1 轮闸门：UNISOC_MAILBOX + SPRD_SIPC 必须内建 =====
+          # 严格 ^CONFIG_X=y$：若 SPRD_SIPC 被 olddefconfig 降级回 m，会当场拦住。
+          # 这是本轮的**核心风险点**：SPRD_SIPC 的依赖是 SPRD_MBOX || UNISOC_MAILBOX，
+          # 只要 UNISOC_MAILBOX 没真正变成 y，SPRD_SIPC 就一定被降级。
+          echo "=== 第 10d-1 轮：两项必须内建 ==="
+          for k in CONFIG_UNISOC_MAILBOX CONFIG_SPRD_SIPC; do
+            if grep -qE "^$k=y$" out/.config; then
+              echo "OK   $k=y（内建）"
+            else
+              echo "!!   $k 不是 =y：$(grep -E "^$k=|^# $k is not set" out/.config || echo '(不存在)')"
+              MISSING=1
+            fi
+          done
+
+          # 被 select 的符号：预期 y，但它是 SPRD_SIPC 的结果，不是我们设的。
+          # 若它不是 y，说明 select 没触发 —— 那 SPRD_SIPC=y 也可疑，一起报。
+          echo "=== 第 10d-1 轮：被 select 的符号（预期 y）==="
+          for k in CONFIG_SPRD_MODEM_POWER_MANAGER; do
+            if grep -qE "^$k=y$" out/.config; then
+              echo "OK   $k=y（被 SPRD_SIPC select）"
+            else
+              echo "!!   $k 不是 =y —— select 没生效，SPRD_SIPC 也可能没真内建"
+              MISSING=1
+            fi
+          done
+
+          # UNISOC_MAILBOX_R2 决定 unisoc-mailbox-phy-r2.o 进不进 unisoc-mailbox 复合模块，
+          # 判据 E 的第 6 个符号 sprd_mbox_wakeup_flag_callback_register_r2 就在这个 .o 里。
+          # 若它被静默关掉，判据 E 要到验收阶段才挂 —— 中间白白浪费 40 分钟编译。
+          # 这正是"开关被静默关掉"那一类，闸门必须拦住。
+          # 它 depends on UNISOC_MAILBOX、是 bool、defconfig 已是 y；
+          # UNISOC_MAILBOX 变 y 时它会保持 y，不引入新变量。
+          echo "=== 第 10d-1 轮：判据 E 符号来源必须开 ==="
+          for k in CONFIG_UNISOC_MAILBOX_R2; do
+            if grep -qE "^$k=y$" out/.config; then
+              echo "OK   $k=y（判据 E 第 6 个符号的来源）"
+            else
+              echo "!!   $k 不是 y —— sprd_mbox_wakeup_flag_callback_register_r2 不会进 vmlinux"
+              MISSING=1
+            fi
+          done
+
+          # 前几轮成果必须保住（六项仍然 =y）
+          echo "=== 第 10d-1 轮：前轮成果必须保住 ==="
+          for k in CONFIG_TRUSTY CONFIG_TRUSTY_VIRTIO CONFIG_TRUSTY_VIRTIO_IPC \
+                   CONFIG_SPRD_GPU_COOLING_DEVICE CONFIG_SPRD_THERMAL CONFIG_ION_SPRD; do
+            grep -qE "^$k=y$" out/.config || { echo "!! 前轮成果丢了: $k"; MISSING=1; }
           done
 
           if [ "$MISSING" != 0 ]; then
@@ -482,32 +564,47 @@ jobs:
           ANY=$(find out -name '*.ko' | head -1 || true)
           [ -n "$ANY" ] && modinfo "$ANY" 2>/dev/null | grep vermagic
 
-          # ===== 第 10c 轮专属验收 =====
-          # 10b 基线 146。
-          # 本轮把 ION_SPRD 改 =y，它本来就没编出来过，所以总数应该仍是 146。
-          # 判「减法 + 符号」，不判总数增减。
-          echo "=== 第 10c 轮专属验收 ==="
+          # ===== 第 10d-1 轮专属验收 =====
+          # 10c 基线 146。
+          # 本轮把 UNISOC_MAILBOX + SPRD_SIPC 改 =y，预期消失 3 个 .ko：
+          #   sipc-core（SPRD_SIPC=y）
+          #   sprd_power_manager（被 SPRD_SIPC select）
+          #   unisoc-mailbox（UNISOC_MAILBOX=y）
+          # 146 − 3 = 143。
+          # 判「减法 + 符号」，不判总数增减本身（总数只打印，异常靠下面的名单兜）。
+          echo "=== 第 10d-1 轮专属验收 ==="
           KO_TOTAL=$(find out -name '*.ko' | wc -l)
-          echo ".ko 总数: $KO_TOTAL （10b 基线 146；本轮 ION_SPRD=y 不产生新 .ko，预期仍是 146）"
+          echo ".ko 总数: $KO_TOTAL （10c 基线 146；预期 143 = 146 − 3）"
           VERIFY_FAIL=0
 
-          # --- 1) 必须消失的 3 个 ---
-          # 前两个是 10b 的成果（复核），第三个是本轮新目标。
-          # 注意 sprd-ion 是连字符：sprd/Makefile 里 sprd-ion-y := sprd_ion.o
+          # --- 1) 必须消失的 6 个 ---
+          # 前三个是 10b/10c 的成果（累积复核，不能只靠闸门——闸门和验收之间隔着编译，
+          #   olddefconfig 或别的 select 可能在这两步之间改变值）；
+          # 后三个是本轮新目标。注意它们不在同一目录，find 全树找。
+          #   trusty-virtio / trusty-ipc / sprd-ion：10b/10c 成果
+          #   sipc-core（SPRD_SIPC=y）
+          #   sprd_power_manager（被 SPRD_SIPC select）
+          #   unisoc-mailbox（UNISOC_MAILBOX=y）
           echo "--- 必须消失（内建后不再产 .ko）---"
-          for m in trusty-virtio trusty-ipc sprd-ion; do
+          for m in trusty-virtio trusty-ipc sprd-ion \
+                   sipc-core sprd_power_manager unisoc-mailbox; do
             f=$(find out -name "$m.ko" | head -1 || true)
             if [ -z "$f" ]; then
               echo "OK       没有 $m.ko"
             else
-              echo "!!       仍有 $m.ko（${f#out/}）—— =y 没生效，可能降级成 =m"
+              echo "!!       仍有 $m.ko（${f#out/}）—— =y 没生效，或 select 没触发"
               VERIFY_FAIL=1
             fi
           done
 
           # --- 2) 必须仍在的（本轮没动的）---
+          # 共 6 个，全部在 146 基线里，10d-1 不该动任何一个。
+          #   trusty-tui / sprd_shm / sprd_thermal_r5p0 / sprd_npu_cooling：10b/10c 的复核
+          #   ims_bridge / ims_bridge_t：本轮没设 SPRD_IMS_BRIDGE(_TRANSIT)，两个都该在。
+          #     ims_bridge_t 只依赖 sipc-core，内建后 depends 变空但 .ko 仍在。
           echo "--- 必须仍在（本轮未动）---"
-          for m in trusty-tui sprd_shm sprd_thermal_r5p0 sprd_npu_cooling; do
+          for m in trusty-tui sprd_shm sprd_thermal_r5p0 sprd_npu_cooling \
+                   ims_bridge ims_bridge_t; do
             f=$(find out -name "$m.ko" | head -1 || true)
             if [ -n "$f" ]; then
               echo "OK       $m.ko 仍存在"
@@ -594,6 +691,81 @@ jobs:
             VERIFY_FAIL=1
           fi
 
+          # --- 核心判据 E：sipc / mailbox 符号确实进了 vmlinux ---
+          # 这是本轮**最重要的判据**，它补上了"产物消失型判据"的盲区：
+          #   只看「sipc-core.ko 消失 + 16 个模块 depends 变空」分不清两种情况：
+          #     (a) 真内建：符号进了 vmlinux → 16 个模块正常
+          #     (b) 开关被静默关掉：.ko 也消失、depends 也变空 → 16 个模块全坏
+          #   (b) 在编译期完全看不出来，要 insmod 才报 Unknown symbol。
+          #   只有 System.map 能区分。
+          # 六个符号分布在 sipc-core 的 5 个不同 .o + unisoc-mailbox 的 r2 .o 里：
+          #   sipc_channel2index       smsg.c            (sipc-core-y)
+          #   smsg_send                smsg.c
+          #   sbuf_read                sbuf.c
+          #   sblock_send              sblock.c
+          #   sprd_create_action_queue sprd_actions_queue.c
+          #   sprd_mbox_wakeup_flag_callback_register_r2  unisoc-mailbox-phy-r2.c
+          # 前 5 个任何一项缺失 → SPRD_SIPC 没真内建；
+          # 第 6 个缺失 → UNISOC_MAILBOX 没真内建（它由 UNISOC_MAILBOX_R2=y 带入）。
+          echo "--- 核心判据 E：sipc/mailbox 符号在 System.map 里 ---"
+          if [ -f out/System.map ]; then
+            for s in sipc_channel2index smsg_send sbuf_read sblock_send \
+                     sprd_create_action_queue \
+                     sprd_mbox_wakeup_flag_callback_register_r2; do
+              if grep -qw "$s" out/System.map; then
+                echo "OK   $s 在 System.map 里"
+              else
+                echo "!!   $s 不在 —— SPRD_SIPC/UNISOC_MAILBOX=y 没真正生效"
+                VERIFY_FAIL=1
+              fi
+            done
+          else
+            echo "!!   out/System.map 不存在 —— 无法直证，本轮判据不成立"
+            VERIFY_FAIL=1
+          fi
+
+          # --- 8) 依赖变化检查：这 16 个模块不该再依赖 sipc-core ---
+          # 10c 的依赖全景里，这 16 个 .ko 的 depends 都含 sipc-core。
+          # 本轮 sipc-core 进 vmlinux 后，这 16 个的 depends 里 sipc-core 必须消失。
+          #
+          # 【关键：找不到 .ko 要判失败，不能 continue】
+          #   这 16 个全在 146 基线里，10d-1 不该动它们任何一个。
+          #   若某个 .ko 意外消失（比如 spipe.ko 没编出来），旧写法 `[ -z "$f" ] && continue`
+          #   会静默跳过、让失败看起来像成功。这里必须 VERIFY_FAIL=1。
+          echo "=== 10d-1 依赖变化：这 16 个模块不该再依赖 sipc-core ==="
+          for m in sprd_ddr_dvfs sprd_cp_dvfs sensorhub seth sipa-dele \
+                   sblock_bridge sbuf_bridge sipx slog_bridge spipe spool \
+                   sprd_modem_loader wcn_bsp sprd_pmic_wdt ims_bridge ims_bridge_t; do
+            f=$(find out -name "$m.ko" | head -1 || true)
+            if [ -z "$f" ]; then
+              echo "!! $m.ko 意外消失 —— 10d-1 不该动它（在 146 基线里）"
+              VERIFY_FAIL=1
+              continue
+            fi
+            d=$(modinfo "$f" 2>/dev/null | sed -n 's/^depends:[[:space:]]*//p')
+            case "$d" in
+              *sipc-core*) echo "!! $m.ko 仍依赖 sipc-core —— SPRD_SIPC=y 没生效" ; VERIFY_FAIL=1 ;;
+              *)           echo "OK $m.ko depends: [${d}]" ;;
+            esac
+          done
+
+          # --- 9) 这两个的 depends 应变空（强证据，但不强判）---
+          # sbuf_bridge 原 depends: sipc-core,sprd_power_manager
+          # sprd_modem_loader 原 depends: sprd_power_manager,sipc-core
+          # 两个依赖源都进 vmlinux 后应变空。但若它们还有我们没数全的其他依赖，
+          # 变不空也正常 → 用 INFO 不用 VERIFY_FAIL，只作参考。
+          echo "=== 这两个的 depends 应变空 ==="
+          for m in sbuf_bridge sprd_modem_loader; do
+            f=$(find out -name "$m.ko" | head -1 || true)
+            [ -z "$f" ] && continue
+            d=$(modinfo "$f" 2>/dev/null | sed -n 's/^depends:[[:space:]]*//p')
+            if [ -z "$d" ]; then
+              echo "OK $m.ko depends 已变空（sipc-core + sprd_power_manager 都进 vmlinux）"
+            else
+              echo "INFO $m.ko depends: [${d}]（预期空，但有其他依赖）"
+            fi
+          done
+
           # --- 7) 依赖全景（本轮新增，以后每轮都带）---
           # 三个理由：① 看 trusty-ipc 还被谁依赖 ② 确认 ion 两个的实际情况
           #           ③ 盘点第 10 轮 BSP 模块会缺哪些符号
@@ -607,7 +779,7 @@ jobs:
           echo "=== 本轮 .ko 完整列表 ==="
           find out -name '*.ko' | sed 's|.*/||' | sort
           echo "总数 $KO_TOTAL"
-          echo "=== 第 10c 轮验收结论: $([ "$VERIFY_FAIL" = 0 ] && echo 通过 || echo 有缺失/异常) ==="
+          echo "=== 第 10d-1 轮验收结论: $([ "$VERIFY_FAIL" = 0 ] && echo 通过 || echo 有缺失/异常) ==="
           echo "（本步判定「内建是否生效」；Image 能不能编看第 8 步）"
 
           exit $RC
