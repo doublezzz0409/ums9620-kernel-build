@@ -265,6 +265,30 @@ jobs:
             -e TRUSTY_VIRTIO \
             -e TRUSTY_VIRTIO_IPC
 
+          # ===== 第 10c 轮：把 sprd-ion 恢复成原厂的内建形态 =====
+          # 原厂 4.14 device-kconfig:3730  CONFIG_ION_SPRD=y（内建，设备上无 sprd_ion.ko）
+          # 我们 defconfig:4561            # CONFIG_ION_SPRD is not set（关着，从没编出来过）
+          #
+          # 【为什么它重要】它导出 4 个符号，相机和 CPP 都在用：
+          #   sprd_ion_get_buffer / get_phys_addr / map_kernel / unmap_kernel
+          #   调用点：kernel_modules/common/camera/core/{common/cam_iommu.c,
+          #           dcam_if_r4p0_isp_r6p11/src/isp_buf.c, isp2.6/src/cam_porting.c}
+          #           kernel_modules/common/camera/cpp/cpp_lite/src/cpp_drv.c
+          # 没有它，第 10 轮编出的 sprd_camera.ko / sprd_cpp.ko 加载时会报 Unknown symbol。
+          #
+          # 【为什么选 =y 不选 =m】
+          #   原厂就是 =y，选 =y 是"恢复原厂"；选 =m 反而偏离。
+          #   而且 =y 不产生 .ko，不用再处理"编了没加载"。
+          #
+          # 【能编，不用改源码】
+          #   sprd_ion.c 是 5.4 树自带（570 行），唯一外部符号 __ion_device_add_heap
+          #   在 ion.c:487 有 EXPORT_SYMBOL_GPL；sprd_ion.c:531 调的 ion_device_add_heap
+          #   是宏：include/linux/ion.h:170
+          #     #define ion_device_add_heap(heap) __ion_device_add_heap(heap, THIS_MODULE)
+          #   ION_SPRD 是 tristate "SPRD ion support" + depends on ION，ION=y 已满足。
+          ./scripts/config --file out/.config \
+            -e ION_SPRD
+
           make O=out ARCH=$ARCH LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
           echo "=== 确认已关闭 ==="
           grep -E "UAPI_HEADER_TEST|CONFIG_KSU" out/.config || echo "(已移除)"
@@ -319,12 +343,11 @@ jobs:
           grep -qE '^CONFIG_TOUCHSCREEN_BOARD_NAME="peony"$' out/.config \
             || { echo "!! TOUCHSCREEN_BOARD_NAME 不是 \"peony\"（--set-str 没生效？）"; MISSING=1; }
 
-          # ===== 第 10b 轮闸门：五项必须都是真正的 =y =====
-          # 严格 ^CONFIG_X=y$：TRUSTY_VIRTIO_IPC 若因 TRUSTY_VIRTIO 没设上而被降级，
-          # 这里会当场拦住，不浪费后面 20 分钟编译。
-          echo "=== 第 10b 轮：五项必须内建 ==="
-          for k in CONFIG_TRUSTY CONFIG_TRUSTY_VIRTIO CONFIG_TRUSTY_VIRTIO_IPC \
-                   CONFIG_SPRD_GPU_COOLING_DEVICE CONFIG_SPRD_THERMAL; do
+          # ===== 第 10c 轮闸门：ION_SPRD 必须内建 =====
+          # 严格 ^CONFIG_X=y$：若被 olddefconfig 降级成 m，会当场拦住，
+          # 不浪费后面 20 分钟编译。
+          echo "=== 第 10c 轮：ION_SPRD 必须内建 ==="
+          for k in CONFIG_ION CONFIG_ION_SPRD; do
             if grep -qE "^$k=y$" out/.config; then
               echo "OK   $k=y（内建）"
             else
@@ -333,11 +356,18 @@ jobs:
             fi
           done
 
+          # 10b 的成果必须保住（五项仍然 =y）
+          echo "=== 第 10c 轮：10b 的成果必须保住 ==="
+          for k in CONFIG_TRUSTY CONFIG_TRUSTY_VIRTIO CONFIG_TRUSTY_VIRTIO_IPC \
+                   CONFIG_SPRD_GPU_COOLING_DEVICE CONFIG_SPRD_THERMAL; do
+            grep -qE "^$k=y$" out/.config || { echo "!! 10b 成果丢了: $k"; MISSING=1; }
+          done
+
           # 连带符号只打印、不判定。
           #   TRUSTY_LOG 是无 prompt 的 tristate（default y），olddefconfig 会重算，
           #   很可能自己变成 y —— 那是 Kconfig 的正常行为，不是错误。
           #   其余四个各由自己的开关门控，预期保持 =m。
-          echo "=== 第 10a 轮：连带符号实际值（仅供参考，不判定）==="
+          echo "=== 第 10c 轮：连带符号实际值（仅供参考，不判定）==="
           for k in CONFIG_TRUSTY_LOG CONFIG_TRUSTY_VIRTIO CONFIG_TRUSTY_VIRTIO_IPC \
                    CONFIG_SPRD_TSHM CONFIG_TRUSTY_TUI \
                    CONFIG_SPRD_THERMAL_R5P0 CONFIG_SPRD_CPU_COOLING \
@@ -452,24 +482,25 @@ jobs:
           ANY=$(find out -name '*.ko' | head -1 || true)
           [ -n "$ANY" ] && modinfo "$ANY" 2>/dev/null | grep vermagic
 
-          # ===== 第 10b 轮专属验收 =====
-          # 10a 基线 148（154 − 6）。
-          # 本轮把 TRUSTY_VIRTIO / TRUSTY_VIRTIO_IPC 改 =y，预期再少 2 个 → 146。
-          # 判「减法」，不判总数（TRUSTY_LOG 那种无 prompt 自动跟随的情况已排除，
-          # 这两个都有 prompt，但总数仍只作参考）。
-          echo "=== 第 10b 轮专属验收 ==="
+          # ===== 第 10c 轮专属验收 =====
+          # 10b 基线 146。
+          # 本轮把 ION_SPRD 改 =y，它本来就没编出来过，所以总数应该仍是 146。
+          # 判「减法 + 符号」，不判总数增减。
+          echo "=== 第 10c 轮专属验收 ==="
           KO_TOTAL=$(find out -name '*.ko' | wc -l)
-          echo ".ko 总数: $KO_TOTAL （10a 基线 148；预期 146 = 148 − 2）"
+          echo ".ko 总数: $KO_TOTAL （10b 基线 146；本轮 ION_SPRD=y 不产生新 .ko，预期仍是 146）"
           VERIFY_FAIL=0
 
-          # --- 1) 必须消失的 2 个 ---
+          # --- 1) 必须消失的 3 个 ---
+          # 前两个是 10b 的成果（复核），第三个是本轮新目标。
+          # 注意 sprd-ion 是连字符：sprd/Makefile 里 sprd-ion-y := sprd_ion.o
           echo "--- 必须消失（内建后不再产 .ko）---"
-          for m in trusty-virtio trusty-ipc; do
+          for m in trusty-virtio trusty-ipc sprd-ion; do
             f=$(find out -name "$m.ko" | head -1 || true)
             if [ -z "$f" ]; then
               echo "OK       没有 $m.ko"
             else
-              echo "!!       仍有 $m.ko（${f#out/}）—— =y 没生效？"
+              echo "!!       仍有 $m.ko（${f#out/}）—— =y 没生效，可能降级成 =m"
               VERIFY_FAIL=1
             fi
           done
@@ -541,6 +572,28 @@ jobs:
             esac
           fi
 
+          # --- 核心判据 D：sprd_ion_* 四个符号确实进了 vmlinux ---
+          # ION_SPRD=y 时 sprd-ion.ko 不产生，只能从 System.map 验证代码进了内核。
+          # 四个符号都是非 static 全局函数（sprd_ion.c:246/262/299/313），会被收录。
+          # 这两条要一起看：
+          #   D 过 + 上面第 1 条过（无 sprd-ion.ko）  = 真内建
+          #   D 挂 + 无 sprd-ion.ko                   = 开关没生效
+          #   D 过 + 有 sprd-ion.ko                   = 降级成 =m
+          echo "--- 核心判据 D：sprd_ion_* 符号在 System.map 里 ---"
+          if [ -f out/System.map ]; then
+            for s in sprd_ion_get_buffer sprd_ion_get_phys_addr sprd_ion_map_kernel sprd_ion_unmap_kernel; do
+              if grep -qw "$s" out/System.map; then
+                echo "OK   $s 在 System.map 里"
+              else
+                echo "!!   $s 不在 —— ION_SPRD=y 没真正生效"
+                VERIFY_FAIL=1
+              fi
+            done
+          else
+            echo "!!   out/System.map 不存在 —— 无法验证符号"
+            VERIFY_FAIL=1
+          fi
+
           # --- 7) 依赖全景（本轮新增，以后每轮都带）---
           # 三个理由：① 看 trusty-ipc 还被谁依赖 ② 确认 ion 两个的实际情况
           #           ③ 盘点第 10 轮 BSP 模块会缺哪些符号
@@ -554,7 +607,7 @@ jobs:
           echo "=== 本轮 .ko 完整列表 ==="
           find out -name '*.ko' | sed 's|.*/||' | sort
           echo "总数 $KO_TOTAL"
-          echo "=== 第 10b 轮验收结论: $([ "$VERIFY_FAIL" = 0 ] && echo 通过 || echo 有缺失/异常) ==="
+          echo "=== 第 10c 轮验收结论: $([ "$VERIFY_FAIL" = 0 ] && echo 通过 || echo 有缺失/异常) ==="
           echo "（本步判定「内建是否生效」；Image 能不能编看第 8 步）"
 
           exit $RC
