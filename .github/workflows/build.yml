@@ -129,6 +129,14 @@ jobs:
             -d KSU -d KSU_DEBUG -d KSU_MANUAL_HOOK -d KSU_SUSFS \
             -d KSU_KPROBES_HOOK -e KSU_DISABLE_MANAGER 2>/dev/null || true
 
+          # 打开 Android 17 FCM 要求的 BPF 两项。
+          # 依赖已核实满足：
+          #   NET_ACT_BPF      depends on NET_CLS_ACT   -> defconfig:1299 CONFIG_NET_CLS_ACT=y ✓
+          #   BPF_STREAM_PARSER depends on INET / BPF_SYSCALL / CGROUP_BPF
+          #                     -> BPF_SYSCALL=y、CGROUP_BPF=y ✓，且它 select NET_SOCK_MSG
+          ./scripts/config --file out/.config \
+            -e NET_ACT_BPF -e BPF_STREAM_PARSER
+
           make O=out ARCH=$ARCH LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
           echo "=== 确认已关闭 ==="
           grep -E "UAPI_HEADER_TEST|CONFIG_KSU" out/.config || echo "(已移除)"
@@ -136,9 +144,14 @@ jobs:
           for k in CONFIG_NET_ACT_BPF CONFIG_BPF_STREAM_PARSER CONFIG_NET_SOCK_MSG \
                    CONFIG_BPF_SYSCALL CONFIG_CGROUP_BPF CONFIG_MODVERSIONS \
                    CONFIG_EROFS_FS CONFIG_DM_USER CONFIG_USERFAULTFD \
-                   CONFIG_ANDROID_PARANOID_NETWORK CONFIG_LOCALVERSION; do
+                   CONFIG_ANDROID_PARANOID_NETWORK CONFIG_LOCALVERSION \
+                   CONFIG_DEBUG_INFO CONFIG_DEBUG_INFO_DWARF4 \
+                   CONFIG_FTRACE CONFIG_KPROBES CONFIG_PROFILING; do
             printf '%-40s %s\n' "$k" "$(grep -E "^$k=|^# $k is not set" out/.config || echo '(不存在)')"
           done
+          echo "=== =m 模块数 ==="
+          echo "总计: $(grep -c '=m$' out/.config)"
+          echo "SPRD: $(grep '=m$' out/.config | grep -c 'CONFIG_SPRD_')"
 
       - name: 编译 Image
         working-directory: kernel
