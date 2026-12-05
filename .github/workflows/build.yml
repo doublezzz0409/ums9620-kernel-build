@@ -137,6 +137,48 @@ jobs:
           ./scripts/config --file out/.config \
             -e NET_ACT_BPF -e BPF_STREAM_PARSER
 
+          # ===== 第 9 轮：打开树内触摸 / 指纹 / GPU =====
+          #
+          # 【头号开关】VENDOR_COMMON_COMPILE
+          #   drivers/Makefile:191
+          #     obj-$(CONFIG_VENDOR_COMMON_COMPILE) += vendor/common/
+          #   不开 → drivers/vendor/common/ 整棵子树不参与构建，
+          #   而触摸和指纹都在它下面 → 开关全设了也只会得到 152 个 .ko。
+          #   它是 bool / default n，defconfig 里一次都没出现，也没有任何 select。
+          #
+          # 【为什么 MALI_MIDGARD 可设可不设】
+          #   drivers/gpu/arm/midgard/mali/Kconfig 里它是 menuconfig + default m，
+          #   第 8 轮没设它照样编出了 mali_kbase.ko。这里显式写上只是让配置可读。
+          #
+          # 【TOUCHSCREEN_BOARD_NAME 必须设成 peony】
+          #   touchscreen_v2/Makefile:36
+          #     -I.../omnivision_tcm/firmware_config/$(CONFIG_TOUCHSCREEN_BOARD_NAME)/
+          #   omnivision_tcm_core.h:47 里 #include "omnivision_config.h"，
+          #   该头只在 firmware_config/peony/ 下。空值 → 路径退化成 firmware_config/，
+          #   找不到头 → 编译失败。
+          #
+          # 【⚠️ 用 --set-str，不是 -s】
+          #   scripts/config 里 -s 是 --state，只打印状态、不写任何东西。
+          #   实测：-s TOUCHSCREEN_BOARD_NAME="peony" 输出 "undef"，文件不变。
+          #
+          # 【-d 的三行是防御性保险】
+          #   CHIPONE_V3 / GCORE_TS_V3 / SITRONIX_INCELL 本来就 default n，
+          #   显式关掉是防止 olddefconfig 或别的 select 把它们打开；
+          #   它们都要各自的板级头，peony 下没有，打开会直接编译报错。
+          ./scripts/config --file out/.config \
+            -e VENDOR_COMMON_COMPILE \
+            -m TOUCHSCREEN_VENDOR_V2 \
+            -e TOUCHSCREEN_OMNIVISION_TCM \
+            -e TOUCHSCREEN_OMNIVISION_TCM_SPI \
+            -d TOUCHSCREEN_OMNIVISION_TCM_I2C \
+            --set-str TOUCHSCREEN_BOARD_NAME peony \
+            -d TOUCHSCREEN_CHIPONE_V3 \
+            -d TOUCHSCREEN_GCORE_TS_V3 \
+            -d TOUCHSCREEN_SITRONIX_INCELL \
+            -m MALI_MIDGARD \
+            -m ZTE_PLATFORM_FINGERPRINT \
+            -e PLATFORM_FINGERPRINT_GOODIX
+
           make O=out ARCH=$ARCH LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
           echo "=== 确认已关闭 ==="
           grep -E "UAPI_HEADER_TEST|CONFIG_KSU" out/.config || echo "(已移除)"
@@ -155,8 +197,35 @@ jobs:
           echo "含SPRD(任意位置): $(grep '=m$' out/.config | grep -c 'SPRD')"
           echo "=== 全部 =m 列表（供与 defconfig 的 151 条对比）==="
           grep '=m$' out/.config | sed 's/=m$//' | sort
-          echo "=== Mali / 触摸 相关实际值 ==="
-          grep -E "CONFIG_MALI_MIDGARD|CONFIG_TOUCHSCREEN_VENDOR_V2|CONFIG_TOUCHSCREEN_OMNIVISION|CONFIG_TOUCHSCREEN_BOARD_NAME|CONFIG_PLATFORM_FINGERPRINT" out/.config || echo "(均未设置)"
+          echo "=== Mali / 触摸 / 指纹 实际值（第 9 轮，缺一项就停）==="
+          for k in CONFIG_VENDOR_COMMON_COMPILE CONFIG_MALI_MIDGARD \
+                   CONFIG_TOUCHSCREEN_VENDOR_V2 \
+                   CONFIG_TOUCHSCREEN_OMNIVISION_TCM \
+                   CONFIG_TOUCHSCREEN_OMNIVISION_TCM_SPI \
+                   CONFIG_TOUCHSCREEN_OMNIVISION_TCM_I2C \
+                   CONFIG_TOUCHSCREEN_BOARD_NAME \
+                   CONFIG_TOUCHSCREEN_CHIPONE_V3 CONFIG_TOUCHSCREEN_GCORE_TS_V3 \
+                   CONFIG_TOUCHSCREEN_SITRONIX_INCELL \
+                   CONFIG_ZTE_PLATFORM_FINGERPRINT CONFIG_PLATFORM_FINGERPRINT_GOODIX \
+                   CONFIG_TOUCHSCREEN_LCD_NOTIFY; do
+            printf '%-44s %s\n' "$k" "$(grep -E "^$k=|^# $k is not set" out/.config || echo '(不存在)')"
+          done
+
+          # 硬闸门：这几个没开成，后面 40 分钟的编译一定白跑，直接失败退出。
+          # 注意 scripts/config -e/-m 拼错符号名是「静默成功」的，这段 grep 是唯一防线。
+          MISSING=0
+          for k in CONFIG_VENDOR_COMMON_COMPILE CONFIG_TOUCHSCREEN_VENDOR_V2 \
+                   CONFIG_TOUCHSCREEN_OMNIVISION_TCM CONFIG_TOUCHSCREEN_OMNIVISION_TCM_SPI \
+                   CONFIG_ZTE_PLATFORM_FINGERPRINT CONFIG_PLATFORM_FINGERPRINT_GOODIX; do
+            grep -qE "^$k=[ym]$" out/.config || { echo "!! 缺失或未开启: $k"; MISSING=1; }
+          done
+          grep -qE '^CONFIG_TOUCHSCREEN_BOARD_NAME="peony"$' out/.config \
+            || { echo "!! TOUCHSCREEN_BOARD_NAME 不是 \"peony\"（--set-str 没生效？）"; MISSING=1; }
+          if [ "$MISSING" != 0 ]; then
+            echo "=== 配置未就绪，中止（不浪费编译时间）==="
+            exit 1
+          fi
+          echo "=== 配置闸门通过 ==="
 
       - name: 编译 Image
         working-directory: kernel
@@ -228,19 +297,48 @@ jobs:
           find out -name '*.ko' | sed 's|.*/||' | sort
 
           echo "=== 重点检查：mali_kbase ==="
-          MK=$(find out -name 'mali_kbase.ko' | head -1)
+          MK=$(find out -name 'mali_kbase.ko' | head -1 || true)
           if [ -n "$MK" ]; then
             ls -l "$MK"
             modinfo "$MK" 2>/dev/null | head -20 || echo "(modinfo 不可用)"
             echo "--- strings 平台标识 ---"
-            strings "$MK" 2>/dev/null | grep -iE "qogirn6pro|ums9620|midgard" | head -10
+            # 末尾必须带 || true：head 读够行数就关管道，grep 收到 SIGPIPE 退出 2，
+            # bash -e 会因此判整个 step 失败 —— 第 8 轮那个假 failure 就是这么来的。
+            strings "$MK" 2>/dev/null | grep -iE "qogirn6pro|ums9620|midgard" | head -10 || true
           else
             echo "!! 基线未产出 mali_kbase.ko（若 CONFIG_MALI_MIDGARD 不是 =m 则属正常）"
           fi
 
           echo "=== vermagic 抽样 ==="
-          ANY=$(find out -name '*.ko' | head -1)
+          ANY=$(find out -name '*.ko' | head -1 || true)
           [ -n "$ANY" ] && modinfo "$ANY" 2>/dev/null | grep vermagic
+
+          # ===== 第 9 轮专属验收 =====
+          # 目的：不让「编译成功但目标模块没出来」显示成绿勾。
+          # 第 8 轮基线 152，第 9 轮预期 154（+zte_tpd +zte_fp）。
+          echo "=== 第 9 轮专属验收 ==="
+          KO_TOTAL=$(find out -name '*.ko' | wc -l)
+          echo ".ko 总数: $KO_TOTAL （第 8 轮基线 152，本轮预期 154）"
+          VERIFY_FAIL=0
+          for m in zte_tpd zte_fp mali_kbase; do
+            f=$(find out -name "$m.ko" | head -1 || true)
+            if [ -n "$f" ]; then
+              echo "OK       $m.ko  $(stat -c%s "$f") B  ${f#out/}"
+              modinfo "$f" 2>/dev/null | grep -E "^vermagic|^depends" || true
+            else
+              echo "MISSING  $m.ko"
+              VERIFY_FAIL=1
+            fi
+          done
+          if [ -z "$(find out -name 'omnivision_tcm.ko' | head -1 || true)" ]; then
+            echo "OK       没有 omnivision_tcm.ko（符合预期，OmniVision 链进 zte_tpd）"
+          else
+            echo "WARN     出现了 omnivision_tcm.ko —— touchscreen_v2/Makefile 可能被改过"
+          fi
+          echo "=== 本轮新增的 .ko（相对第 8 轮基线）==="
+          find out -name '*.ko' | sed 's|.*/||' | sort > /tmp/ko_now.txt
+          echo "总数 $KO_TOTAL"
+          echo "=== 第 9 轮验收结论: $([ "$VERIFY_FAIL" = 0 ] && echo 通过 || echo 有缺失) ==="
 
           exit $RC
 
@@ -251,7 +349,7 @@ jobs:
           make -j"$(nproc)" O=out ARCH=$ARCH LLVM=1 LLVM_IAS=1 \
                CROSS_COMPILE=aarch64-linux-gnu- dtbs 2>&1 | tee dtb.log
           echo "=== 与 2h10 相关的 dtb ==="
-          find out/arch/arm64/boot/dts -name '*2h10*' -o -name '*qogirn6*' | head -20
+          find out/arch/arm64/boot/dts -name '*2h10*' -o -name '*qogirn6*' | head -20 || true
 
       - name: 汇总
         if: always()
