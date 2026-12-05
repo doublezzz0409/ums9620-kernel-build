@@ -107,9 +107,20 @@ jobs:
           # 用宿主 x86 的 libc 头去验，缺 32 位 libc 就 fatal error。
           # 这对 Image 毫无用处，直接关掉。
           ./scripts/config --file out/.config -d UAPI_HEADER_TEST
+
+          # 关掉 KernelSU / BakaSU。
+          # ReSukiSU 的 Kconfig 里 `config KSU` 是 `default y`，所以默认就会编。
+          # 而它的 Kbuild 会算 KERNEL_TYPE：5.4 -> GKI 1.0，
+          # 然后 tracepoint hook 只支持 GKI 2.0(5.10+)，直接 $(error) 停掉：
+          #   *** TP hooks are incompatible with Non-GKI/GKI 1.0 kernels.
+          # 我们要的是干净的内核，不是 root 方案，关掉即可。
+          ./scripts/config --file out/.config \
+            -d KSU -d KSU_DEBUG -d KSU_MANUAL_HOOK -d KSU_SUSFS \
+            -d KSU_KPROBES_HOOK -e KSU_DISABLE_MANAGER 2>/dev/null || true
+
           make O=out ARCH=$ARCH LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
           echo "=== 确认已关闭 ==="
-          grep -E "UAPI_HEADER_TEST" out/.config || echo "(已移除)"
+          grep -E "UAPI_HEADER_TEST|CONFIG_KSU" out/.config || echo "(已移除)"
           echo "=== 关键配置实测值 ==="
           for k in CONFIG_NET_ACT_BPF CONFIG_BPF_STREAM_PARSER CONFIG_NET_SOCK_MSG \
                    CONFIG_BPF_SYSCALL CONFIG_CGROUP_BPF CONFIG_MODVERSIONS \
