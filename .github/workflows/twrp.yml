@@ -285,16 +285,22 @@ jobs:
         run: |
           # 第 1 轮的教训：`lunch ... | tail -40` 之后 `$?` 是 tail 的退出码，
           # lunch 明明失败了这个 step 却报 success，一路烧到编译段才炸。
-          # 这里改成 pipefail + PIPESTATUS，并且**lunch 失败就立刻判红**（省 3 小时）。
+          #
+          # 第 2 轮的教训（更贵）：**lunch 绝对不能进管道**。
+          # 它是 envsetup.sh 里的 shell 函数，靠 `set_stuff_for_environment` 往**当前 shell**
+          # 导出 TARGET_PRODUCT / OUT 等变量。一旦 `lunch | tee`，它就跑在子 shell 里，
+          # 导出全部丢失 —— 第 2 轮 lunch 明明成功（TARGET_PRODUCT=twrp_ARES），
+          # 父 shell 里却是空字符串，被我自己的断言判红。
+          # 正确写法：重定向到文件，再 cat 出来。
           set +e
           source build/envsetup.sh > "$GITHUB_WORKSPACE/envsetup.log" 2>&1
           echo "=== envsetup 尾部 ==="
           tail -20 "$GITHUB_WORKSPACE/envsetup.log"
           echo "=== lunch ${{ github.event.inputs.lunch_target || 'twrp_ARES-eng' }} ==="
-          set -o pipefail
-          lunch "${{ github.event.inputs.lunch_target || 'twrp_ARES-eng' }}" 2>&1 \
-            | tee "$GITHUB_WORKSPACE/lunch.log" | tail -60
-          RC=${PIPESTATUS[0]}
+          lunch "${{ github.event.inputs.lunch_target || 'twrp_ARES-eng' }}" \
+            > "$GITHUB_WORKSPACE/lunch.log" 2>&1
+          RC=$?
+          tail -60 "$GITHUB_WORKSPACE/lunch.log"
           echo "=== lunch 退出码: $RC ==="
           echo "=== 环境变量 ==="
           echo "TARGET_PRODUCT=$TARGET_PRODUCT"
