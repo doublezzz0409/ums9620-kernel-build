@@ -74,6 +74,11 @@ jobs:
     timeout-minutes: 350
 
     steps:
+      - name: 取出本仓库（判据脚本在这里）
+        # 第 5 轮漏了这一步：workflow 里用的是 ramdisk_libs.py，
+        # 但没有 checkout 就没有这个文件，判据自己先挂了。
+        uses: actions/checkout@v4
+
       - name: 显示参数
         run: |
           echo "TWRP 分支 : ${{ github.event.inputs.twrp_branch || 'twrp-12.1' }}"
@@ -489,7 +494,10 @@ jobs:
           # 只看「文件在不在」不够：第 4 轮的镜像文件都在，但 recovery 启动时
           # CANNOT LINK EXECUTABLE ... "libresetprop.so" not found，init 每 5 秒重启。
           LIBS_FAIL=0
-          if python3 "$GITHUB_WORKSPACE/.github/scripts/ramdisk_libs.py" ramdisk.cpio; then
+          if [ ! -f "$GITHUB_WORKSPACE/.github/scripts/ramdisk_libs.py" ]; then
+            echo "!!   判据脚本不在 $GITHUB_WORKSPACE/.github/scripts/ —— checkout 步骤漏了"
+            LIBS_FAIL=1
+          elif python3 "$GITHUB_WORKSPACE/.github/scripts/ramdisk_libs.py" ramdisk.cpio; then
             echo "OK   三个入口的依赖闭包完整"
           else
             echo "!!   依赖有缺失 —— 真机上 recovery 会 CANNOT LINK 然后无限重启"
