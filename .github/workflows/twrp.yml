@@ -3,6 +3,18 @@ name: Build TWRP for ARES (TYH212U)
 # 目的：只回答一个问题 —— 能不能给天翼一号 2022（ARES / UMS9620_2h10）编出 TWRP。
 # 不刷机，不碰设备。编出来就上传，编不出来就留日志。
 #
+# 【第 5 轮：补上真机实测发现的缺库】
+#   第 4 轮产物在真机上用 `fastboot flash boot_b` + `set_active b` 启动成功，
+#   内核、ramdisk、adbd 都起来了，但 TWRP 主程序 5 毫秒就 exit status 1：
+#     CANNOT LINK EXECUTABLE "/system/bin/recovery": library "libresetprop.so" not found
+#   → init 每 5 秒重启一次，界面永远不出来。
+#   根因：这棵树开了 TW_INCLUDE_CRYPTO，TWRP 的 Android.mk:368 自动打开
+#   TW_INCLUDE_LIBRESETPROP，:442-443 让 recovery 链接 libresetprop；
+#   但 RECOVERY_LIBRARY_SOURCE_FILES 没有它 → 库只进 system/lib64，没进 ramdisk。
+#   本轮两处：
+#     ⑤ BoardConfig 里把 libresetprop.so 加进 RECOVERY_LIBRARY_SOURCE_FILES
+#     ⑥ 判据升级成「沿 DT_NEEDED 做传递闭包」——文件在不在不等于能不能跑
+#
 # 【第 2 轮：修掉第 1 轮的两个缺陷】
 #   第 1 轮（run 47606296099）挂在「编译 TWRP」段，根因不在编译，在 lunch：
 #     device/chinatelecom/ARES/device.mk:24: error: PRODUCT_STATIC_BOOT_CONTROL_HAL is obsolete.
@@ -237,6 +249,17 @@ jobs:
           grep -q '^TW_INCLUDE_FASTBOOTD' BoardConfig.mk || \
             printf '\n# fastbootd：TWRP prebuilt/Android.mk:41-42 的开关，重划动态分区的前提\nTW_INCLUDE_FASTBOOTD := true\n' >> BoardConfig.mk
 
+          # ④ 把 libresetprop.so 加进 ramdisk 的拷贝清单
+          #    这棵树开了 TW_INCLUDE_CRYPTO，TWRP 的 Android.mk:368 会自动
+          #    `TW_INCLUDE_LIBRESETPROP := true`，于是 :442-443 让 recovery 链接 libresetprop；
+          #    但 RECOVERY_LIBRARY_SOURCE_FILES（prebuilt/Android.mk）里没有它，
+          #    结果库只装进 system/lib64，没进 ramdisk →
+          #      CANNOT LINK EXECUTABLE "/system/bin/recovery": library "libresetprop.so" not found
+          #    → recovery 退出码 1 → init 每 5 秒重启一次，界面永远不出来（真机实测）。
+          #    BoardConfig 比所有 Android.mk 先解析，且该变量全用 `+=`（无 `:=` 覆盖），所以这里加有效。
+          grep -q 'libresetprop.so' BoardConfig.mk || \
+            printf '\n# [ARES] recovery 链接了 libresetprop，但上游 RECOVERY_LIBRARY_SOURCE_FILES 没带它\nRECOVERY_LIBRARY_SOURCE_FILES += $(TARGET_OUT_SHARED_LIBRARIES)/libresetprop.so\n' >> BoardConfig.mk
+
           echo "########## 改之后 ##########"
           cat device.mk
           echo "--- BoardConfig.mk 尾部 ---"
@@ -258,6 +281,11 @@ jobs:
             echo "OK   TW_INCLUDE_FASTBOOTD := true"
           else
             echo "!!   缺 TW_INCLUDE_FASTBOOTD"; FAIL=1
+          fi
+          if grep -q 'RECOVERY_LIBRARY_SOURCE_FILES += .*libresetprop[.]so' BoardConfig.mk; then
+            echo "OK   libresetprop.so 已进 ramdisk 拷贝清单"
+          else
+            echo "!!   缺 libresetprop 拷贝项 —— recovery 会在真机上链接失败"; FAIL=1
           fi
           if grep -q '^    bootctrl.ums9620' device.mk; then
             echo "OK   PRODUCT_PACKAGES 里的 bootctrl.ums9620 还在（只删了 obsolete 的那段）"
@@ -398,7 +426,7 @@ jobs:
           # python 代码用 -c 单行写，避免缩进破坏 YAML。
           python3 -c "import sys,struct;d=open(sys.argv[1],'rb').read(64);print('magic      :',d[0:8]);ver=struct.unpack('<I',d[40:44])[0] if len(d)>=44 else -1;print('header_ver :',ver);print('kernel/ramdisk/os/boot_size:',struct.unpack('<IIII',d[8:24]) if ver>=1 and len(d)>=24 else 'n/a')" "$BOOT" 2>&1 | tee bootheader.txt
 
-      - name: fastbootd 硬判据（解 ramdisk 逐个点）
+      - name: ramdisk 硬判据（fastbootd + 动态库闭包）
         # 「有 boot.img」≠「TWRP 该有的东西都在里面」。
         # TWRP 对我们有三个角色：①能进去 ②能备份/恢复 ③能重划动态分区（靠 fastbootd）。
         # 第 ③ 个是 A17 能不能装的硬前提 —— fastbootd 不在 ramdisk 里，这一轮就算失败。
@@ -457,8 +485,20 @@ jobs:
           echo "=== 顶层目录 ==="
           awk -F/ 'NF>=1{print $1}' ramdisk-list.txt | sort -u | head -20
 
+          echo "=== 动态库依赖闭包（沿 DT_NEEDED 传递解析）==="
+          # 只看「文件在不在」不够：第 4 轮的镜像文件都在，但 recovery 启动时
+          # CANNOT LINK EXECUTABLE ... "libresetprop.so" not found，init 每 5 秒重启。
+          LIBS_FAIL=0
+          if python3 "$GITHUB_WORKSPACE/.github/scripts/ramdisk_libs.py" ramdisk.cpio; then
+            echo "OK   三个入口的依赖闭包完整"
+          else
+            echo "!!   依赖有缺失 —— 真机上 recovery 会 CANNOT LINK 然后无限重启"
+            LIBS_FAIL=1
+          fi
+
           echo "=== 判据 ==="
           FAIL=0
+          [ "$LIBS_FAIL" = 0 ] || FAIL=1
           if grep -q 'system/bin/fastbootd' ramdisk-list.txt; then
             echo "OK   /system/bin/fastbootd 在 ramdisk 里"
           else
