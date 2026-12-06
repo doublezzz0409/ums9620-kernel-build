@@ -412,11 +412,29 @@ jobs:
           fi
           echo "boot.img: $BOOT"
 
-          # v2 头没有 pagesize 字段（固定 2048）；kernel 从第 1 页起，ramdisk 紧随其后按页对齐。
-          # 注意：这里必须写成单行 —— YAML 块标量遇到零缩进行会被截断（第 1 轮已经踩过一次）。
-          python3 -c "import sys,struct;d=open(sys.argv[1],'rb').read();ks=struct.unpack('<I',d[8:12])[0];rs=struct.unpack('<I',d[12:16])[0];ver=struct.unpack('<I',d[40:44])[0];ps=2048 if ver<3 else 4096;off=ps*((ps+ks+ps-1)//ps);open('ramdisk.bin','wb').write(d[off:off+rs]);print('header_ver=%d pagesize=%d kernel=%d ramdisk=%d offset=%d'%(ver,ps,ks,rs,off))" "$BOOT"
+          # 【第 3 轮踩的坑】v1/v2 头**沿用 v0 的字段顺序**：
+          #   偏移 8  kernel_size
+          #   偏移 12 kernel_addr      ← 不是 ramdisk_size！
+          #   偏移 16 ramdisk_size
+          #   偏移 20 ramdisk_addr
+          #   偏移 36 page_size
+          #   偏移 40 header_version
+          # 第 3 轮按「8=kernel_size, 12=ramdisk_size」去读（那是 v3/v4 的排法），
+          # 读到 ramdisk_size=32768（其实是 kernel_addr=0x8000），只截了 32 KiB 就解压，
+          # 于是 cpio 只列出 4 个条目、误判「fastbootd 不在里面」。
+          # 真实 ramdisk 是 28,966,635 B（= ramdisk-recovery.img 的大小）。
+          # 注意：必须写成单行 —— YAML 块标量遇到零缩进行会被截断。
+          python3 -c "import sys,struct;d=open(sys.argv[1],'rb').read();ver=struct.unpack('<I',d[40:44])[0];ks=struct.unpack('<I',d[8:12])[0];rs=struct.unpack('<I',d[16:20])[0] if ver<=2 else struct.unpack('<I',d[12:16])[0];ps=struct.unpack('<I',d[36:40])[0] if ver<=2 else 4096;ps=ps if ps in (2048,4096) else 2048;off=ps*((ps+ks+ps-1)//ps);open('ramdisk.bin','wb').write(d[off:off+rs]);print('header_ver=%d pagesize=%d kernel=%d ramdisk=%d offset=%d'%(ver,ps,ks,rs,off))" "$BOOT"
+          echo "=== 头字段自校验（page_size 必须是 2048/4096）==="
+          python3 -c "import sys,struct;d=open(sys.argv[1],'rb').read(64);print('kernel_addr=%d ramdisk_addr=%d page_size=%d header_version=%d'%struct.unpack('<IIII',bytes().join([d[12:16],d[20:24],d[36:40],d[40:44]])))" "$BOOT"
           ls -l ramdisk.bin
           file ramdisk.bin
+          RSIZE=$(wc -c < ramdisk.bin)
+          if [ "$RSIZE" -lt 1000000 ]; then
+            echo "!!   解出来的 ramdisk 只有 $RSIZE B —— 头解析或偏移算错了，后面的判据不可信"
+            exit 1
+          fi
+          echo "OK   ramdisk 段 $RSIZE B（TWRP 的 ramdisk-recovery 量级是 20–30 MB）"
 
           if gzip -t ramdisk.bin 2>/dev/null; then
             gzip -dc ramdisk.bin > ramdisk.cpio; echo "解压：gzip"
