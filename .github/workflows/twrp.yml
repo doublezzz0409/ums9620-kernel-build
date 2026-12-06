@@ -3,6 +3,18 @@ name: Build TWRP for ARES (TYH212U)
 # 目的：只回答一个问题 —— 能不能给天翼一号 2022（ARES / UMS9620_2h10）编出 TWRP。
 # 不刷机，不碰设备。编出来就上传，编不出来就留日志。
 #
+# 【第 2 轮：修掉第 1 轮的两个缺陷】
+#   第 1 轮（run 47606296099）挂在「编译 TWRP」段，根因不在编译，在 lunch：
+#     device/chinatelecom/ARES/device.mk:24: error: PRODUCT_STATIC_BOOT_CONTROL_HAL is obsolete.
+#     → dumpvars failed → "** Don't have a product spec for: 'twrp_ARES'"
+#     → TARGET_PRODUCT 回落 aosp_arm → soong 报 "TW_THEME: not set"（下游症状，不是原因）
+#   本轮改四处：
+#     ① 删 device.mk 里那 5 行 obsolete 变量（AOSP 12.1 config.mk:110 硬错误）
+#     ② 补 PRODUCT_USE_DYNAMIC_PARTITIONS := true（本机实测动态分区）
+#     ③ 补 TW_INCLUDE_FASTBOOTD := true（prebuilt/Android.mk:41-42 的门控）
+#     ④ lunch 段改成 pipefail + PIPESTATUS 并硬判红（第 1 轮它失败了却报 success）
+#   另外新增一条硬判据：解 boot.img 的 ramdisk，确认 /system/bin/fastbootd 真的在里面。
+#
 # 【为什么和内核编译分开】
 #   TWRP 用的是原厂 4.14 的 prebuilt kernel（设备树自带），与 5.4 内核线完全独立。
 #   源码树是 AOSP 12.1 的 minimal-manifest-twrp，体量远大于内核，单独一个 workflow。
@@ -181,6 +193,79 @@ jobs:
           echo "=== 打完后自检 ==="
           ./patch.sh --check 2>&1 | tail -20 || echo "(check 非零退出是正常的，说明有文件处于 patched 状态)"
 
+      - name: 修复设备树（AOSP 12.1 硬错误 + fastbootd）
+        # 第 1 轮实测失败，根因在这棵树里两处，都在这里就地修：
+        #
+        # ① device.mk:24-28 的 PRODUCT_STATIC_BOOT_CONTROL_HAL
+        #    AOSP 12.1 的 build/make/core/config.mk:110 把它列进 KATI_obsolete_var，
+        #    赋值即报错：error: PRODUCT_STATIC_BOOT_CONTROL_HAL is obsolete.
+        #    → dumpvars failed → "** Don't have a product spec for: 'twrp_ARES'"
+        #    → TARGET_PRODUCT 回落 aosp_arm → 之后 soong 报 "TW_THEME: not set"（那只是下游症状，
+        #      本文件 BoardConfig.mk:109 明明写了 TW_THEME := portrait_hdpi）
+        #
+        # ② BoardConfig.mk 缺 TW_INCLUDE_FASTBOOTD
+        #    TWRP 的 prebuilt/Android.mk:41-42 原文：
+        #      ifneq ($(filter $(PRODUCT_USE_DYNAMIC_PARTITIONS) $(TW_INCLUDE_FASTBOOTD),true),)
+        #      RECOVERY_BINARY_SOURCE_FILES += $(TARGET_RECOVERY_ROOT_OUT)/system/bin/fastbootd
+        #    这棵树两个都没设 → 编出来也没有 fastbootd → 重划动态分区做不了 → A17 装不上。
+        #    本机实测是动态分区（super 8,589,934,592 B，组 qti_dynamic_partitions_a/b，
+        #    物理 backing /dev/block/sda49），所以 PRODUCT_USE_DYNAMIC_PARTITIONS 也补上。
+        working-directory: ${{ github.workspace }}/twrp/device/chinatelecom/ARES
+        run: |
+          echo "########## 改之前 ##########"
+          cat device.mk
+          echo "--- BoardConfig.mk 尾部 ---"
+          tail -12 BoardConfig.mk
+
+          # ① 删掉 PRODUCT_STATIC_BOOT_CONTROL_HAL 整段（到最后一行 libcutils 为止）
+          #    先确认两个锚点都在，避免 sed 范围匹配不到而删到文件末尾
+          if ! grep -q '^PRODUCT_STATIC_BOOT_CONTROL_HAL' device.mk; then
+            echo "!!   锚点 PRODUCT_STATIC_BOOT_CONTROL_HAL 不在，停止（不改）"
+            exit 1
+          fi
+          if ! grep -q '^    libcutils$' device.mk; then
+            echo "!!   锚点 libcutils 不在，停止（不改）"
+            exit 1
+          fi
+          sed -i '/^PRODUCT_STATIC_BOOT_CONTROL_HAL/,/^    libcutils$/d' device.mk
+
+          # ② 补 PRODUCT_USE_DYNAMIC_PARTITIONS
+          grep -q '^PRODUCT_USE_DYNAMIC_PARTITIONS' device.mk || \
+            printf '\n# 设备实测为动态分区（super 8,589,934,592 B，组 qti_dynamic_partitions_a/b）\nPRODUCT_USE_DYNAMIC_PARTITIONS := true\n' >> device.mk
+
+          # ③ 补 TW_INCLUDE_FASTBOOTD
+          grep -q '^TW_INCLUDE_FASTBOOTD' BoardConfig.mk || \
+            printf '\n# fastbootd：TWRP prebuilt/Android.mk:41-42 的开关，重划动态分区的前提\nTW_INCLUDE_FASTBOOTD := true\n' >> BoardConfig.mk
+
+          echo "########## 改之后 ##########"
+          cat device.mk
+          echo "--- BoardConfig.mk 尾部 ---"
+          tail -12 BoardConfig.mk
+
+          echo "########## 断言 ##########"
+          FAIL=0
+          if grep -q 'PRODUCT_STATIC_BOOT_CONTROL_HAL' device.mk; then
+            echo "!!   PRODUCT_STATIC_BOOT_CONTROL_HAL 仍在"; FAIL=1
+          else
+            echo "OK   已移除 PRODUCT_STATIC_BOOT_CONTROL_HAL"
+          fi
+          if grep -q '^PRODUCT_USE_DYNAMIC_PARTITIONS := true' device.mk; then
+            echo "OK   PRODUCT_USE_DYNAMIC_PARTITIONS := true"
+          else
+            echo "!!   缺 PRODUCT_USE_DYNAMIC_PARTITIONS"; FAIL=1
+          fi
+          if grep -q '^TW_INCLUDE_FASTBOOTD := true' BoardConfig.mk; then
+            echo "OK   TW_INCLUDE_FASTBOOTD := true"
+          else
+            echo "!!   缺 TW_INCLUDE_FASTBOOTD"; FAIL=1
+          fi
+          if grep -q '^    bootctrl.ums9620' device.mk; then
+            echo "OK   PRODUCT_PACKAGES 里的 bootctrl.ums9620 还在（只删了 obsolete 的那段）"
+          else
+            echo "(注意) PRODUCT_PACKAGES 里没看到 bootctrl.ums9620"
+          fi
+          [ "$FAIL" = 0 ] || { echo "!! 设备树修复不完整"; exit 1; }
+
       - name: 编译前自检
         working-directory: ${{ github.workspace }}/twrp
         run: |
@@ -198,17 +283,49 @@ jobs:
       - name: lunch
         working-directory: ${{ github.workspace }}/twrp
         run: |
+          # 第 1 轮的教训：`lunch ... | tail -40` 之后 `$?` 是 tail 的退出码，
+          # lunch 明明失败了这个 step 却报 success，一路烧到编译段才炸。
+          # 这里改成 pipefail + PIPESTATUS，并且**lunch 失败就立刻判红**（省 3 小时）。
           set +e
           source build/envsetup.sh > "$GITHUB_WORKSPACE/envsetup.log" 2>&1
           echo "=== envsetup 尾部 ==="
           tail -20 "$GITHUB_WORKSPACE/envsetup.log"
           echo "=== lunch ${{ github.event.inputs.lunch_target || 'twrp_ARES-eng' }} ==="
-          lunch "${{ github.event.inputs.lunch_target || 'twrp_ARES-eng' }}" 2>&1 | tail -40
-          echo "=== lunch 退出码: $? ==="
+          set -o pipefail
+          lunch "${{ github.event.inputs.lunch_target || 'twrp_ARES-eng' }}" 2>&1 \
+            | tee "$GITHUB_WORKSPACE/lunch.log" | tail -60
+          RC=${PIPESTATUS[0]}
+          echo "=== lunch 退出码: $RC ==="
           echo "=== 环境变量 ==="
           echo "TARGET_PRODUCT=$TARGET_PRODUCT"
           echo "TARGET_DEVICE=$TARGET_DEVICE"
           echo "OUT=$OUT"
+
+          if [ "$RC" != 0 ]; then
+            echo "!!   lunch 失败，不再往下走"
+            exit 1
+          fi
+          case "$TARGET_PRODUCT" in
+            *ARES*) echo "OK   TARGET_PRODUCT=$TARGET_PRODUCT" ;;
+            *) echo "!!   TARGET_PRODUCT=$TARGET_PRODUCT，不是 ARES 的产品 —— 设备树没被认到"
+               exit 1 ;;
+          esac
+
+          # 第 1 轮 lunch 其实是挂的，症状被误读成 "TW_THEME: not set"。
+          # 这里直接把三个关键变量从 build 系统里 dump 出来（get_build_var 走 dumpvars，
+          # 配置有问题就会在这里非零退出），而不是信 shell 里残留的值。
+          FAIL=0
+          for v in TW_THEME TW_INCLUDE_FASTBOOTD PRODUCT_USE_DYNAMIC_PARTITIONS BOARD_USES_RECOVERY_AS_BOOT; do
+            val=$(get_build_var "$v")
+            rcv=$?
+            echo "$v = [$val]  (rc=$rcv)"
+            if [ "$rcv" != 0 ]; then echo "!!   get_build_var $v 失败"; FAIL=1; fi
+          done
+          [ "$(get_build_var TW_THEME)" = "" ] && { echo "!!   TW_THEME 为空"; FAIL=1; }
+          [ "$(get_build_var TW_INCLUDE_FASTBOOTD)" = "true" ] || { echo "!!   TW_INCLUDE_FASTBOOTD 不是 true"; FAIL=1; }
+          [ "$(get_build_var PRODUCT_USE_DYNAMIC_PARTITIONS)" = "true" ] || { echo "!!   PRODUCT_USE_DYNAMIC_PARTITIONS 不是 true"; FAIL=1; }
+          [ "$FAIL" = 0 ] || { echo "!!   产品配置自检未通过"; exit 1; }
+          echo "=== 产品配置自检通过 ==="
 
       - name: 编译 TWRP
         working-directory: ${{ github.workspace }}/twrp
@@ -275,6 +392,64 @@ jobs:
           # python 代码用 -c 单行写，避免缩进破坏 YAML。
           python3 -c "import sys,struct;d=open(sys.argv[1],'rb').read(64);print('magic      :',d[0:8]);ver=struct.unpack('<I',d[40:44])[0] if len(d)>=44 else -1;print('header_ver :',ver);print('kernel/ramdisk/os/boot_size:',struct.unpack('<IIII',d[8:24]) if ver>=1 and len(d)>=24 else 'n/a')" "$BOOT" 2>&1 | tee bootheader.txt
 
+      - name: fastbootd 硬判据（解 ramdisk 逐个点）
+        # 「有 boot.img」≠「TWRP 该有的东西都在里面」。
+        # TWRP 对我们有三个角色：①能进去 ②能备份/恢复 ③能重划动态分区（靠 fastbootd）。
+        # 第 ③ 个是 A17 能不能装的硬前提 —— fastbootd 不在 ramdisk 里，这一轮就算失败。
+        working-directory: ${{ github.workspace }}/twrp
+        run: |
+          set +e
+          BOOT=$(find out -name 'boot.img' -size +1M 2>/dev/null | head -1)
+          if [ -z "$BOOT" ]; then
+            echo "没有 boot.img —— 编译段已经判过失败了，这里不重复判红"
+            exit 0
+          fi
+          echo "boot.img: $BOOT"
+
+          # v2 头没有 pagesize 字段（固定 2048）；kernel 从第 1 页起，ramdisk 紧随其后按页对齐。
+          # 注意：这里必须写成单行 —— YAML 块标量遇到零缩进行会被截断（第 1 轮已经踩过一次）。
+          python3 -c "import sys,struct;d=open(sys.argv[1],'rb').read();ks=struct.unpack('<I',d[8:12])[0];rs=struct.unpack('<I',d[12:16])[0];ver=struct.unpack('<I',d[40:44])[0];ps=2048 if ver<3 else 4096;off=ps*((ps+ks+ps-1)//ps);open('ramdisk.bin','wb').write(d[off:off+rs]);print('header_ver=%d pagesize=%d kernel=%d ramdisk=%d offset=%d'%(ver,ps,ks,rs,off))" "$BOOT"
+          ls -l ramdisk.bin
+          file ramdisk.bin
+
+          if gzip -t ramdisk.bin 2>/dev/null; then
+            gzip -dc ramdisk.bin > ramdisk.cpio; echo "解压：gzip"
+          elif lz4 -dc ramdisk.bin > ramdisk.cpio 2>/dev/null && [ -s ramdisk.cpio ]; then
+            echo "解压：lz4"
+          elif xz -dc ramdisk.bin > ramdisk.cpio 2>/dev/null && [ -s ramdisk.cpio ]; then
+            echo "解压：xz"
+          elif lzma -dc ramdisk.bin > ramdisk.cpio 2>/dev/null && [ -s ramdisk.cpio ]; then
+            echo "解压：lzma"
+          else
+            cp ramdisk.bin ramdisk.cpio; echo "解压：未识别，按裸 cpio 处理"
+          fi
+          ls -l ramdisk.cpio
+
+          cpio -it < ramdisk.cpio > ramdisk-list.txt 2>/dev/null
+          cpio -itv < ramdisk.cpio > ramdisk-listv.txt 2>/dev/null
+          echo "=== ramdisk 条目数: $(wc -l < ramdisk-list.txt) ==="
+          echo "=== 关键条目 ==="
+          grep -E '(^|/)(init|fastbootd|lpdump|lpmake|recovery|twrp)$' ramdisk-list.txt | sort -u | head -20
+          echo "=== 顶层目录 ==="
+          awk -F/ 'NF>=1{print $1}' ramdisk-list.txt | sort -u | head -20
+
+          echo "=== 判据 ==="
+          FAIL=0
+          if grep -q 'system/bin/fastbootd' ramdisk-list.txt; then
+            echo "OK   /system/bin/fastbootd 在 ramdisk 里"
+          else
+            echo "!!   /system/bin/fastbootd 不在 ramdisk 里 —— 重划动态分区做不了，A17 装不上"
+            FAIL=1
+          fi
+          if [ "$(wc -l < ramdisk-list.txt)" -gt 100 ]; then
+            echo "OK   ramdisk 有 $(wc -l < ramdisk-list.txt) 个条目，不是空壳"
+          else
+            echo "!!   ramdisk 条目只有 $(wc -l < ramdisk-list.txt) 个，疑似解包失败"
+            FAIL=1
+          fi
+          echo "=== fastbootd 判据: $([ "$FAIL" = 0 ] && echo 通过 || echo 失败) ==="
+          exit $FAIL
+
       - name: 产物体检
         if: always()
         working-directory: ${{ github.workspace }}/twrp
@@ -305,9 +480,14 @@ jobs:
           path: |
             twrp/bootimage.log
             twrp/recoveryimage.log
+            twrp/lunch.log
+            twrp/ramdisk-list.txt
+            twrp/ramdisk-listv.txt
+            twrp/bootheader.txt
             syncwatch.log
             buildwatch.log
             envsetup.log
+            lunch.log
           if-no-files-found: warn
 
       - name: 上传 TWRP 镜像（有就传）
