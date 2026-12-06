@@ -1,0 +1,320 @@
+name: Build TWRP for ARES (TYH212U)
+
+# 目的：只回答一个问题 —— 能不能给天翼一号 2022（ARES / UMS9620_2h10）编出 TWRP。
+# 不刷机，不碰设备。编出来就上传，编不出来就留日志。
+#
+# 【为什么和内核编译分开】
+#   TWRP 用的是原厂 4.14 的 prebuilt kernel（设备树自带），与 5.4 内核线完全独立。
+#   源码树是 AOSP 12.1 的 minimal-manifest-twrp，体量远大于内核，单独一个 workflow。
+#
+# 【设备树来源】eebbkbuilder/android_device_chinatelecom_ares-twrp
+#   选了它而不是 Xpsoted 那棵，因为：
+#   ① 自带 prebuilt kernel + dtb.img（不用编内核）
+#   ② 已内置 legacy DRM 补丁（TW_DRM_LEGACY_MODESET := true）——
+#      H01「展锐 TWRP 卡 logo」这个通病已经处理过
+#   ③ 通过 patch.sh 覆盖 12 个文件，不改源码树，可还原
+
+on:
+  workflow_dispatch:
+    inputs:
+      twrp_branch:
+        description: 'TWRP manifest 分支'
+        required: false
+        default: 'twrp-12.1'
+      device_repo:
+        description: '设备树仓库'
+        required: false
+        default: 'https://github.com/eebbkbuilder/android_device_chinatelecom_ares-twrp.git'
+      device_branch:
+        description: '设备树分支'
+        required: false
+        default: 'device-tree'
+      lunch_target:
+        description: 'lunch 目标'
+        required: false
+        default: 'twrp_ARES-eng'
+      jobs:
+        description: '并行编译数'
+        required: false
+        default: '8'
+
+env:
+  MANIFEST_URL: https://github.com/minimal-manifest-twrp/platform_manifest_twrp_aosp
+  WORKSPACE: ${{ github.workspace }}/twrp
+
+jobs:
+  build:
+    name: Build TWRP
+    runs-on: ubuntu-22.04
+    # AOSP 12.1 sync + 编译很慢，给足上限（GitHub 单 job 上限 6 小时）
+    timeout-minutes: 350
+
+    steps:
+      - name: 显示参数
+        run: |
+          echo "TWRP 分支 : ${{ github.event.inputs.twrp_branch || 'twrp-12.1' }}"
+          echo "设备树    : ${{ github.event.inputs.device_repo || 'https://github.com/eebbkbuilder/android_device_chinatelecom_ares-twrp.git' }}"
+          echo "设备树分支: ${{ github.event.inputs.device_branch || 'device-tree' }}"
+          echo "lunch     : ${{ github.event.inputs.lunch_target || 'twrp_ARES-eng' }}"
+          echo "起始磁盘："
+          df -h /
+          nproc
+          free -h
+
+      - name: 腾出磁盘空间
+        # AOSP 12.1 源码 + 编译产物很大。GitHub 免费 runner 可用空间约 50 GB，
+        # 默认被一堆预装工具链占着。这一步是 TWRP 能不能编成的**前提**，不是可选优化。
+        run: |
+          echo "=== 清理前 ==="
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache /usr/local/share/boost || true
+          # Docker 镜像和容器在 runner 上占不少，这个 job 用不到
+          sudo rm -rf /var/lib/docker/* 2>/dev/null || true
+          sudo rm -rf /usr/local/lib/android/sdk || true
+          sudo apt-get clean
+          # 删掉 swapfile 文件但不关 swap（关 swap 反而可能 OOM）
+          sudo rm -f /swapfile || true
+          echo "=== 清理后 ==="
+          df -h /
+
+      - name: 安装编译依赖
+        run: |
+          sudo apt-get update -qq
+          # 基础工具
+          sudo apt-get install -y -qq \
+            bc bison build-essential ccache curl flex g++-multilib gcc-multilib \
+            git gnupg gperf imagemagick lib32readline-dev lib32z1-dev \
+            libelf-dev liblz4-tool libsdl1.2-dev libssl-dev libxml2 libxml2-utils \
+            lzop pngcrush rsync schedtool squashfs-tools xsltproc zip zlib1g-dev \
+            python3 python-is-python3 openjdk-11-jdk unzip
+          # 32 位 ncurses：AOSP 12.1 的宿主工具链需要
+          sudo apt-get install -y -qq lib32ncurses-dev libncurses-dev || true
+          # ⚠️ Ubuntu 22.04 没有 libncurses5 / libtinfo5，而 AOSP 12.1 的某些 prebuilt
+          #    宿主工具是链着 libncurses.so.5 的。从 focal 取两个 deb 补上，装不上不算错。
+          (
+            cd /tmp
+            for p in "ncurses/libtinfo5_6.2-0ubuntu2.1_amd64.deb" \
+                     "ncurses/libncurses5_6.2-0ubuntu2.1_amd64.deb"; do
+              f=$(basename "$p")
+              curl -fsSLO "http://archive.ubuntu.com/ubuntu/pool/universe/$p" && \
+                sudo dpkg -i "$f" || echo "跳过 $f（装不上不影响，先记着）"
+            done
+          ) || true
+          # AOSP 12.1 要求 JDK 11。runner 上可能还有 17，用 alternatives 锁死。
+          sudo update-alternatives --set java /usr/lib/jvm/java-11-openjdk-amd64/bin/java 2>/dev/null || true
+          sudo update-alternatives --set javac /usr/lib/jvm/java-11-openjdk-amd64/bin/javac 2>/dev/null || true
+          echo "JAVA_HOME=/usr/lib/jvm/java-11-openjdk-amd64" >> "$GITHUB_ENV"
+          echo "=== 版本 ==="
+          java -version 2>&1 | head -3
+          python3 --version
+          git --version
+          make --version | head -1
+          df -h /
+
+      - name: 安装 repo 工具
+        run: |
+          mkdir -p ~/bin
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o ~/bin/repo
+          chmod a+x ~/bin/repo
+          echo "$HOME/bin" >> $GITHUB_PATH
+          ~/bin/repo --version
+          git config --global user.name "TWRP Build"
+          git config --global user.email "twrp-build@localhost"
+          git config --global color.ui false
+
+      - name: repo init
+        run: |
+          mkdir -p "$WORKSPACE"
+          cd "$WORKSPACE"
+          repo init -u "$MANIFEST_URL" \
+                    -b "${{ github.event.inputs.twrp_branch || 'twrp-12.1' }}" \
+                    --depth=1 --no-clone-bundle 2>&1 | tail -30
+          echo "=== manifest 里的 project 数 ==="
+          grep -c "<project" .repo/manifests/default.xml || true
+
+      - name: repo sync
+        # 1061 个 project。--depth=1 已经把体积压到最低，再压就得删 .git，会破坏 repo。
+        # 后台每 60 秒记一次磁盘，编不下来时能看出是空间问题还是代码问题。
+        run: |
+          cd "$WORKSPACE"
+          set +e
+          (
+            for i in $(seq 1 90); do
+              echo "[$(date -u +%H:%M:%S)] disk: $(df -h / | tail -1 | awk '{print $4" free"}')"
+              sleep 60
+            done
+          ) > "$GITHUB_WORKSPACE/syncwatch.log" 2>&1 &
+          WATCH=$!
+          repo sync -c -j"${{ github.event.inputs.jobs || '8' }}" \
+                    --force-sync --no-clone-bundle --no-tags 2>&1 | tail -60
+          RC=${PIPESTATUS[0]}
+          kill $WATCH 2>/dev/null || true
+          echo "=== repo sync 退出码: $RC ==="
+          df -h /
+          du -sh "$WORKSPACE" 2>/dev/null
+          exit $RC
+
+      - name: 放入设备树
+        run: |
+          cd "$WORKSPACE"
+          DEST="device/chinatelecom/ARES"
+          rm -rf "$DEST"
+          mkdir -p device/chinatelecom
+          git clone --depth=1 -b "${{ github.event.inputs.device_branch || 'device-tree' }}" \
+                    "${{ github.event.inputs.device_repo || 'https://github.com/eebbkbuilder/android_device_chinatelecom_ares-twrp.git' }}" \
+                    "$DEST" 2>&1 | tail -10
+          echo "=== 设备树内容 ==="
+          ls -la "$DEST"
+          echo "=== prebuilt kernel / dtb ==="
+          ls -l "$DEST/prebuilt/kernel" "$DEST/prebuilt/dtb.img"
+          sha256sum "$DEST/prebuilt/kernel" "$DEST/prebuilt/dtb.img"
+          echo "=== 与本地留存的副本对比（若大小一致即视为同一份）==="
+          echo "本地记录：kernel 20977680 B / dtb 161164 B"
+
+      - name: 打补丁
+        working-directory: ${{ github.workspace }}/twrp/device/chinatelecom/ARES
+        run: |
+          cd prebuilt/sourcecode
+          chmod +x patch.sh recovery.sh
+          ./patch.sh 2>&1 | tail -30
+          echo "=== 打完后自检 ==="
+          ./patch.sh --check 2>&1 | tail -20 || echo "(check 非零退出是正常的，说明有文件处于 patched 状态)"
+
+      - name: 编译前自检
+        working-directory: ${{ github.workspace }}/twrp
+        run: |
+          echo "=== 关键路径检查 ==="
+          for p in build/envsetup.sh build/make/core/Makefile \
+                   bootable/recovery bootable/recovery/minuitwrp \
+                   system/vold external/openssl prebuilts/clang/host/linux-x86; do
+            if [ -e "$p" ]; then echo "OK   $p"; else echo "!!   缺 $p"; fi
+          done
+          echo "=== 设备树是否在位 ==="
+          ls -l device/chinatelecom/ARES/BoardConfig.mk || echo "!! BoardConfig.mk 不在位"
+          echo "=== 磁盘 ==="
+          df -h /
+
+      - name: lunch
+        working-directory: ${{ github.workspace }}/twrp
+        run: |
+          set +e
+          source build/envsetup.sh > "$GITHUB_WORKSPACE/envsetup.log" 2>&1
+          echo "=== envsetup 尾部 ==="
+          tail -20 "$GITHUB_WORKSPACE/envsetup.log"
+          echo "=== lunch ${{ github.event.inputs.lunch_target || 'twrp_ARES-eng' }} ==="
+          lunch "${{ github.event.inputs.lunch_target || 'twrp_ARES-eng' }}" 2>&1 | tail -40
+          echo "=== lunch 退出码: $? ==="
+          echo "=== 环境变量 ==="
+          echo "TARGET_PRODUCT=$TARGET_PRODUCT"
+          echo "TARGET_DEVICE=$TARGET_DEVICE"
+          echo "OUT=$OUT"
+
+      - name: 编译 TWRP
+        working-directory: ${{ github.workspace }}/twrp
+        run: |
+          # GitHub Actions 的 bash 是 `bash -e`。make 一失败脚本就退出，
+          # 后面的产物收集和诊断全丢 —— 用 set +e + PIPESTATUS 接管。
+          set +e
+          source build/envsetup.sh > /dev/null 2>&1
+          lunch "${{ github.event.inputs.lunch_target || 'twrp_ARES-eng' }}" > /dev/null 2>&1
+          (
+            for i in $(seq 1 200); do
+              echo "[$(date -u +%H:%M:%S)] disk: $(df -h / | tail -1 | awk '{print $4" free"}')  out: $(du -sh out 2>/dev/null | cut -f1)"
+              sleep 60
+            done
+          ) > "$GITHUB_WORKSPACE/buildwatch.log" 2>&1 &
+          WATCH=$!
+
+          # 【为什么先 bootimage】
+          #   BoardConfig.mk 里 BOARD_USES_RECOVERY_AS_BOOT := true
+          #   → recovery 被打进 boot 分区，不是独立的 recovery.img。
+          #   设备树 README 写的是 `mka recoveryimage`，但这个配置下 recoveryimage
+          #   target 可能不存在。两个都跑，以实际产出的 .img 为准。
+          echo "############ 第一目标：bootimage ############"
+          mka bootimage -j"${{ github.event.inputs.jobs || '8' }}" 2>&1 | tee bootimage.log | tail -80
+          RC1=${PIPESTATUS[0]}
+          echo "=== bootimage 退出码: $RC1 ==="
+
+          echo "############ 第二目标：recoveryimage ############"
+          mka recoveryimage -j"${{ github.event.inputs.jobs || '8' }}" 2>&1 | tee recoveryimage.log | tail -60
+          RC2=${PIPESTATUS[0]}
+          echo "=== recoveryimage 退出码: $RC2 ==="
+
+          kill $WATCH 2>/dev/null || true
+          echo "=== 磁盘 ==="
+          df -h /
+          du -sh out 2>/dev/null
+
+          # 收集产物
+          echo "=== out/target/product/ARES 下的镜像 ==="
+          find out/target/product -maxdepth 2 -name '*.img' -printf '%10s  %p\n' 2>/dev/null | sort -k2
+          echo "=== 所有 .img（全树兜底） ==="
+          find out -name '*.img' -size +1M -printf '%10s  %p\n' 2>/dev/null | head -40
+
+          # 两个都失败才判失败；有一个成功就算能编
+          if [ "$RC1" != 0 ] && [ "$RC2" != 0 ]; then
+            echo "!! 两个 target 都失败"
+            exit 1
+          fi
+          exit 0
+
+      - name: 解 boot header
+        if: always()
+        working-directory: ${{ github.workspace }}/twrp
+        run: |
+          BOOT=$(find out -name 'boot.img' -size +1M 2>/dev/null | head -1)
+          if [ -z "$BOOT" ]; then
+            echo "没有 boot.img，跳过"
+            exit 0
+          fi
+          echo "boot.img: $BOOT"
+          ls -l "$BOOT"
+          file "$BOOT"
+          # 注意：这里不能用 heredoc —— YAML 的块标量不允许零缩进行，
+          # python 代码用 -c 单行写，避免缩进破坏 YAML。
+          python3 -c "import sys,struct;d=open(sys.argv[1],'rb').read(64);print('magic      :',d[0:8]);ver=struct.unpack('<I',d[40:44])[0] if len(d)>=44 else -1;print('header_ver :',ver);print('kernel/ramdisk/os/boot_size:',struct.unpack('<IIII',d[8:24]) if ver>=1 and len(d)>=24 else 'n/a')" "$BOOT" 2>&1 | tee bootheader.txt
+
+      - name: 产物体检
+        if: always()
+        working-directory: ${{ github.workspace }}/twrp
+        run: |
+          {
+            echo "## TWRP 编译结果"
+            echo ""
+            echo "- manifest 分支: \`${{ github.event.inputs.twrp_branch || 'twrp-12.1' }}\`"
+            echo "- lunch: \`${{ github.event.inputs.lunch_target || 'twrp_ARES-eng' }}\`"
+            echo "- 磁盘: $(df -h / | tail -1)"
+            echo ""
+            echo "### 产物"
+            echo '```'
+            find out -name '*.img' -size +1M -printf '%10s  %p\n' 2>/dev/null | head -30
+            echo '```'
+            echo ""
+            echo "### boot.img header"
+            echo '```'
+            cat bootheader.txt 2>/dev/null || echo "(无)"
+            echo '```'
+          } >> $GITHUB_STEP_SUMMARY
+
+      - name: 上传日志（失败也有）
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: twrp-build-log
+          path: |
+            twrp/bootimage.log
+            twrp/recoveryimage.log
+            syncwatch.log
+            buildwatch.log
+            envsetup.log
+          if-no-files-found: warn
+
+      - name: 上传 TWRP 镜像（有就传）
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: twrp-images
+          path: |
+            twrp/out/target/product/ARES/*.img
+          if-no-files-found: warn
