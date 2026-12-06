@@ -357,6 +357,38 @@ jobs:
             -e SPRD_IPA_DELEGATE \
             -e SPRD_IMS_BRIDGE
 
+          # ===== 第 10d-3 轮：给 slog_bridge 补上它的符号来源（2 项）=====
+          # 10d-2 把 SLOG_BRIDGE 推迟的原因就是本轮要解决的东西：
+          #   slog_bridge.c 在 CONFIG_USB_F_VSERIAL_BYPASS_USER=y 时走 extern 分支，
+          #   引用 usb_f_vser.ko 里的三个 vser_* 符号。10d-2 实测
+          #   slog_bridge.ko depends: [usb_f_vser] 印证了这一点。
+          #   内建代码引用模块符号 + --no-undefined = Image 链接失败。
+          # 本轮把 usb_f_vser 也变成内建，符号来源进 vmlinux，阻断解除。
+          #
+          # 【⚠️ 必须设 USB_CONFIGFS_F_VSERIAL，不能设 USB_F_VSERIAL】
+          #   drivers/usb/gadget/Kconfig:243-244
+          #     config USB_F_VSERIAL
+          #             tristate              ← 无 prompt！
+          #   无 prompt 的符号用户设不了值，olddefconfig 会重新算。
+          #   能设的是同一文件 :548-552：
+          #     config USB_CONFIGFS_F_VSERIAL
+          #             tristate "Vendor Serial"   ← 有 prompt
+          #             depends on USB_CONFIGFS    ← defconfig 实测 =y
+          #             select USB_F_VSERIAL       ← 靠这条把 USB_F_VSERIAL 带成 y
+          #   这是 10b 轮 TRUSTY_LOG 的同一个坑：无 prompt 的符号只能靠 select/default 来。
+          #
+          # 【原厂依据】4.14 device-kconfig.txt
+          #   :3314  CONFIG_USB_F_VSERIAL=y
+          #   :3339  CONFIG_USB_CONFIGFS_F_VSERIAL=y
+          #   两个都是 y，本轮是恢复原厂形态。
+          #
+          # 【为什么 usb_f_vser 可以内建】
+          #   它不在 10d-2 的依赖全景里 = 它自己 depends 为空 = 不引用任何模块符号，
+          #   不会引入新的反方向阻断。
+          ./scripts/config --file out/.config \
+            -e USB_CONFIGFS_F_VSERIAL \
+            -e SPRD_SIPC_SLOG_BRIDGE
+
           make O=out ARCH=$ARCH LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
           echo "=== 确认已关闭 ==="
           grep -E "UAPI_HEADER_TEST|CONFIG_KSU" out/.config || echo "(已移除)"
@@ -518,7 +550,7 @@ jobs:
           #     LDFLAGS_vmlinux := --no-undefined -X（Makefile:1180 export 给 link-vmlinux.sh），
           #     → Image 链接阶段直接失败。
           #   要一起做，必须同时把 USB_F_VSERIAL 抬成 y（原厂 4.14 device-kconfig:3314 就是 y），
-          #   那是另一项改动，留到 10d-3 单独验证。
+          #   → 那件事就是紧随其后的第 10d-3 轮，见下一段。
           echo "=== 第 10d-2 轮：11 项必须内建 ==="
           for k in CONFIG_SPRD_SIPC_ZERO_COPY_SIPX CONFIG_SPRD_SIPC_SPIPE \
                    CONFIG_SPRD_SIPC_SPOOL CONFIG_SPRD_SIPC_SETH \
@@ -533,16 +565,23 @@ jobs:
             fi
           done
 
-          # 反向检查：本轮故意不做的那一项必须仍然是 m。
-          # 若它被别的 select 顶成 y，就会踩上面那条链接阻断 —— 这里提前拦住。
-          echo "=== 第 10d-2 轮：SLOG_BRIDGE 必须仍是 m（本轮故意不做）==="
-          if grep -qE "^CONFIG_SPRD_SIPC_SLOG_BRIDGE=m$" out/.config; then
-            echo "OK   CONFIG_SPRD_SIPC_SLOG_BRIDGE=m（符合预期）"
-          else
-            echo "!!   CONFIG_SPRD_SIPC_SLOG_BRIDGE 不是 m：$(grep -E "^CONFIG_SPRD_SIPC_SLOG_BRIDGE=|^# CONFIG_SPRD_SIPC_SLOG_BRIDGE is not set" out/.config || echo '(不存在)')"
-            echo "     若是 y，vmlinux 会引用 usb_f_vser.ko 里的三个 vser_* 符号，链接必挂"
-            MISSING=1
-          fi
+          # ===== 第 10d-3 轮闸门：slog_bridge 的符号来源必须内建 =====
+          # 这三项缺一不可：
+          #   USB_CONFIGFS_F_VSERIAL=y  是我们设的（有 prompt）
+          #   USB_F_VSERIAL=y           是 select 带出来的（**必须实测**，不能假设)
+          #   SPRD_SIPC_SLOG_BRIDGE=y   是目标本身
+          # 若中间那个没变成 y，链接就必挂 —— 所以必须显式查，不能只查我们设的那个。
+          echo "=== 第 10d-3 轮：符号来源 + 目标都必须内建 ==="
+          for k in CONFIG_USB_CONFIGFS_F_VSERIAL CONFIG_USB_F_VSERIAL \
+                   CONFIG_SPRD_SIPC_SLOG_BRIDGE; do
+            if grep -qE "^$k=y$" out/.config; then
+              echo "OK   $k=y（内建）"
+            else
+              echo "!!   $k 不是 =y：$(grep -E "^$k=|^# $k is not set" out/.config || echo '(不存在)')"
+              echo "     → 符号来源没进 vmlinux，Image 链接会因 --no-undefined 失败"
+              MISSING=1
+            fi
+          done
 
           # 无 prompt / 受本轮影响的连带符号：只打印，不判定。
           echo "=== 第 10d-2 轮：连带符号实际值（仅供参考，不判定）==="
@@ -666,20 +705,19 @@ jobs:
           ANY=$(find out -name '*.ko' | head -1 || true)
           [ -n "$ANY" ] && modinfo "$ANY" 2>/dev/null | grep vermagic
 
-          # ===== 第 10d-2 轮专属验收（累积：10b / 10c / 10d-1 的判据一条不丢）=====
-          # 10d-1 基线 143。
-          # 本轮 11 项改 =y，预期消失 11 个 .ko：
-          #   sipx / spipe / spool / seth / sbuf_bridge / sblock_bridge   （sipc 6 项）
-          #   sipa-core / sipa_eth / sipa_usb / sipa-dele                 （ipa 4 项）
-          #   ims_bridge                                                  （ims 1 项）
-          # 143 − 11 = 132。
+          # ===== 第 10d-3 轮专属验收（累积：10b / 10c / 10d-1 / 10d-2 的判据一条不丢）=====
+          # 10d-2 基线 132。
+          # 本轮 2 项改 =y，预期消失 2 个 .ko：
+          #   usb_f_vser（USB_CONFIGFS_F_VSERIAL=y → select USB_F_VSERIAL=y）
+          #   slog_bridge（SPRD_SIPC_SLOG_BRIDGE=y）
+          # 132 − 2 = 130。
           # 判「减法 + 符号」，不判总数增减本身（总数只打印，异常靠下面的名单兜）。
-          echo "=== 第 10d-2 轮专属验收 ==="
+          echo "=== 第 10d-3 轮专属验收 ==="
           KO_TOTAL=$(find out -name '*.ko' | wc -l)
-          echo ".ko 总数: $KO_TOTAL （10d-1 基线 143；预期 132 = 143 − 11）"
+          echo ".ko 总数: $KO_TOTAL （10d-2 基线 132；预期 130 = 132 − 2）"
           VERIFY_FAIL=0
 
-          # --- 1) 必须消失的 17 个（累积复核 6 + 本轮 11）---
+          # --- 1) 必须消失的 19 个（累积 17 + 本轮 2）---
           # 复核不能只靠闸门：闸门和验收之间隔着 40 分钟编译，
           #   olddefconfig 或别的 select 可能在这两步之间改变值。
           # 前 6 个是 10b/10c/10d-1 的成果；后 11 个是本轮目标。
@@ -690,7 +728,8 @@ jobs:
           for m in trusty-virtio trusty-ipc sprd-ion \
                    sipc-core sprd_power_manager unisoc-mailbox \
                    sipx spipe spool seth sbuf_bridge sblock_bridge \
-                   sipa-core sipa_eth sipa_usb sipa-dele ims_bridge; do
+                   sipa-core sipa_eth sipa_usb sipa-dele ims_bridge \
+                   usb_f_vser slog_bridge; do
             f=$(find out -name "$m.ko" | head -1 || true)
             if [ -z "$f" ]; then
               echo "OK       没有 $m.ko"
@@ -701,15 +740,15 @@ jobs:
           done
 
           # --- 2) 必须仍在的（本轮没动的 / 本轮故意不做的）---
-          # 共 6 个，全部在 143 基线里。
+          # 共 5 个，全部在 132 基线里。
           #   trusty-tui / sprd_shm / sprd_thermal_r5p0 / sprd_npu_cooling：10b/10c 的复核
-          #   slog_bridge：本轮**故意不做**（见闸门段长注释），必须仍在且仍是 =m
           #   ims_bridge_t：Kconfig 原文 "only on orca board"，本机 TYH212U/ARES，
-          #     且原厂 4.14 没这个符号；本轮不设 SPRD_IMS_BRIDGE_TRANSIT，它该在。
-          #     ims_bridge 本轮已内建（.ko 消失），改由上面「必须消失」覆盖。
-          echo "--- 必须仍在（本轮未动 / 本轮故意不做）---"
+          #     且原厂 4.14 没这个符号；不设 SPRD_IMS_BRIDGE_TRANSIT，它该在。
+          #     ims_bridge 已内建（.ko 消失），由上面「必须消失」覆盖。
+          #   slog_bridge 本轮已转为内建，也从本清单移入「必须消失」。
+          echo "--- 必须仍在（本轮未动）---"
           for m in trusty-tui sprd_shm sprd_thermal_r5p0 sprd_npu_cooling \
-                   slog_bridge ims_bridge_t; do
+                   ims_bridge_t; do
             f=$(find out -name "$m.ko" | head -1 || true)
             if [ -n "$f" ]; then
               echo "OK       $m.ko 仍存在"
@@ -829,19 +868,18 @@ jobs:
             VERIFY_FAIL=1
           fi
 
-          # --- 8) 依赖变化检查：仍未内建的 8 个模块不该再依赖 sipc-core ---
+          # --- 8) 依赖变化检查：仍未内建的 7 个模块不该再依赖 sipc-core ---
           # 10c 依赖全景里原有一批模块的 depends 含 sipc-core。
-          # 10d-1 已证明其中 16 个都不再依赖；10d-2 之后其中 8 个自己变成内建、
-          # .ko 消失（seth / sipa-dele / sblock_bridge / sbuf_bridge /
-          # sipx / spipe / spool / ims_bridge），已由上面「必须消失」覆盖。
-          # 这里只剩 8 个仍需查 depends。
+          # 10d-1 已证明其中 16 个都不再依赖；10d-2 之后其中 8 个变成内建、
+          # .ko 消失；10d-3 之后 slog_bridge 也变成内建。它们都已由上面
+          # 「必须消失」覆盖，这里只剩 7 个仍需查 depends。
           #
           # 【关键：找不到 .ko 要判失败，不能 continue】
-          #   这 8 个全在 143 基线里，本轮不该动它们任何一个。
+          #   这 7 个全在 132 基线里，本轮不该动它们任何一个。
           #   若某个 .ko 意外消失，旧写法 `[ -z "$f" ] && continue`
           #   会静默跳过、让失败看起来像成功。这里必须 VERIFY_FAIL=1。
-          echo "=== 依赖变化：这 8 个仍未内建的模块不该再依赖 sipc-core ==="
-          for m in sprd_ddr_dvfs sprd_cp_dvfs sensorhub slog_bridge \
+          echo "=== 依赖变化：这 7 个仍未内建的模块不该再依赖 sipc-core ==="
+          for m in sprd_ddr_dvfs sprd_cp_dvfs sensorhub \
                    sprd_modem_loader wcn_bsp sprd_pmic_wdt ims_bridge_t; do
             f=$(find out -name "$m.ko" | head -1 || true)
             if [ -z "$f" ]; then
@@ -872,17 +910,18 @@ jobs:
             fi
           done
 
-          # --- 判据 F①②③：11 个内建项的独立证据（本轮新增，以后每轮都带）---
+          # --- 判据 F①②③：13 个内建项的独立证据（以后每轮都带）---
           # 【为什么必须有这一条】
-          #   11 个目标里 9 个零 EXPORT_SYMBOL：spipe / spool / seth / sbuf_bridge /
-          #   sblock_bridge / sipa_eth / sipa_usb / sipa-dele / ims_bridge。
+          #   13 个目标里 9 个零 EXPORT_SYMBOL（spipe / spool / seth / sbuf_bridge /
+          #   sblock_bridge / sipa_eth / sipa_usb / sipa-dele / ims_bridge）；
+          #   有导出的 4 个是 sipx / sipa-core / slog_bridge / usb_f_vser。
           #   对它们，「.ko 消失 + depends 变空」在「真内建」和「开关被静默关掉」
           #   两种情况下完全一样。CONFIG_LTO_CLANG + CONFIG_CFI_CLANG 又会改写/内联
           #   static 符号名，所以 System.map 对这 9 个不可靠。
           #   out/modules.builtin 由 obj-Y 驱动
           #   （Makefile.modbuiltin:14/36/43；confdata.c:729 只收 S_TRISTATE 且值 != n），
           #   与符号名 / static / LTO / CFI 全部无关。
-          echo "=== 判据 F①：11 个 .ko 必须在 modules.builtin、且离开 modules.order ==="
+          echo "=== 判据 F①：13 个 .ko 必须在 modules.builtin、且离开 modules.order ==="
           if [ ! -f out/modules.builtin ]; then
             echo "!!   out/modules.builtin 不存在（make modules 没生成？）"
             VERIFY_FAIL=1
@@ -896,7 +935,8 @@ jobs:
           # 不会因路径写法差异假失败。命中时把实际那一行打出来，路径也一并可见。
           # （sipx / seth / spool 等名字互不为后缀，不会互相误命中。）
           for m in sipx spipe spool seth sbuf_bridge sblock_bridge \
-                   sipa-core sipa_eth sipa_usb sipa-dele ims_bridge; do
+                   sipa-core sipa_eth sipa_usb sipa-dele ims_bridge \
+                   usb_f_vser slog_bridge; do
             hit=$(grep -E "/${m}[.]ko$" out/modules.builtin 2>/dev/null | head -1)
             if [ -n "$hit" ]; then
               echo "OK   builtin: $hit"
@@ -911,10 +951,12 @@ jobs:
             fi
           done
 
-          # --- 判据 F②：有导出的 2 个模块，查非 static 全局符号确实进了 vmlinux ---
-          echo "=== 判据 F②：sipx / sipa-core 的导出符号在 System.map ==="
+          # --- 判据 F②：有导出的模块，查非 static 全局符号确实进了 vmlinux ---
+          # slog_bridge 导出的两个符号也一并查（10d-3 新增）。
+          echo "=== 判据 F②：sipx / sipa-core / slog_bridge 的导出符号在 System.map ==="
           if [ -f out/System.map ]; then
-            for s in sipx_get_ack_blk_len sipx_get sipx_put sipa_get_ep_info; do
+            for s in sipx_get_ack_blk_len sipx_get sipx_put sipa_get_ep_info \
+                     sb_record clean_sendlist; do
               if grep -qE "[[:space:]]${s}$" out/System.map; then
                 echo "OK   $s 在 System.map 里"
               else
@@ -969,7 +1011,7 @@ jobs:
             [ "$RC" = 0 ] && RC=1
           fi
 
-          echo "=== 第 10d-2 轮验收结论: $([ "$VERIFY_FAIL" = 0 ] && echo 通过 || echo 有缺失/异常) ==="
+          echo "=== 第 10d-3 轮验收结论: $([ "$VERIFY_FAIL" = 0 ] && echo 通过 || echo 有缺失/异常) ==="
           echo "（本步判定「内建是否生效」；Image 能不能编看第 8 步）"
 
           exit $RC
