@@ -322,6 +322,41 @@ jobs:
             -e UNISOC_MAILBOX \
             -e SPRD_SIPC
 
+          # ===== 第 10d-2 轮：把 sipc 余项 + sipa + ims_bridge 恢复成内建（11 项）=====
+          # 依据 第10d-2轮-分析方案.md（12 项）减去 SPRD_SIPC_SLOG_BRIDGE 一项。
+          # 减它不是保守，是源码级硬阻断 —— 见下面闸门段的长注释，
+          # 以及 arch/arm64/Makefile:13 的 LDFLAGS_vmlinux := --no-undefined -X。
+          #
+          # 【SETH 必须和 ZERO_COPY_SIPX 同一轮】
+          #   drivers/net/sprd/seth/Kconfig:3-5 有两条 depends
+          #   （SPRD_SIPC + SPRD_SIPC_ZERO_COPY_SIPX），是 AND。
+          #   ZERO_COPY_SIPX 还是 m 时，olddefconfig 会把 SETH 压回 m。
+          #
+          # 【IPA_ETH / IPA_USB 必须显式写】
+          #   sipa_v3/Kconfig:17/28 两条 depends on SPRD_IPA_V3。
+          #   depends 不会把子项往上顶，父项 y 不代表子项 y，必须逐条 -e。
+          #
+          # 【IPA_DELEGATE 的 depends 是 OR】
+          #   sipa_delegate/Kconfig:5  depends on SPRD_IPA_V3 || SPRD_SIPC
+          #   SPRD_SIPC 已是 y（10d-1 成果），本来就满足；本轮把 IPA_V3 也设 y，两条腿都硬。
+          #
+          # 【IMS_BRIDGE 的依赖已全满足】
+          #   net/ims_bridge/Kconfig:5-9  depends on INET && NETFILTER && SPRD_SIPC
+          #   defconfig 实测 INET=y、NETFILTER=y；SPRD_SIPC 10d-1 已 =y。
+          #   default m 且有 prompt，-e 能直接设成 y。
+          ./scripts/config --file out/.config \
+            -e SPRD_SIPC_ZERO_COPY_SIPX \
+            -e SPRD_SIPC_SPIPE \
+            -e SPRD_SIPC_SPOOL \
+            -e SPRD_SIPC_SETH \
+            -e SPRD_SIPC_SBUF_BRIDGE \
+            -e SPRD_SIPC_SBLOCK_BRIDGE \
+            -e SPRD_IPA_V3 \
+            -e SPRD_IPA_ETH \
+            -e SPRD_IPA_USB \
+            -e SPRD_IPA_DELEGATE \
+            -e SPRD_IMS_BRIDGE
+
           make O=out ARCH=$ARCH LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
           echo "=== 确认已关闭 ==="
           grep -E "UAPI_HEADER_TEST|CONFIG_KSU" out/.config || echo "(已移除)"
@@ -460,6 +495,73 @@ jobs:
             grep -qE "^$k=y$" out/.config || { echo "!! 前轮成果丢了: $k"; MISSING=1; }
           done
 
+          # ===== 第 10d-2 轮闸门：11 项必须内建 =====
+          # 严格 ^CONFIG_X=y$：任何一项被 olddefconfig 降级都会当场拦住，
+          # 不浪费后面 40 分钟编译。
+          #
+          # 【为什么是 11 项，不是分析方案里的 12 项】
+          #   SPRD_SIPC_SLOG_BRIDGE 本轮**故意不做**，原因是源码级硬阻断：
+          #
+          #   1) slog_bridge.c:105-112 在 CONFIG_USB_F_VSERIAL_BYPASS_USER 定义时
+          #      走 extern 分支（defconfig 实测该符号 =y），引用三个外部符号：
+          #        vser_pass_user_write / kernel_vser_register_callback /
+          #        kernel_vser_set_pass_mode
+          #   2) 这三个符号只在 drivers/usb/gadget/function/f_vserial.c:1004/1011/1017
+          #      定义并 EXPORT_SYMBOL（1009/1015/1073）。
+          #   3) 而 f_vserial.o 只由 function/Makefile:60-61 编进 usb_f_vser.o：
+          #        obj-$(CONFIG_USB_F_VSERIAL) += usb_f_vser.o
+          #      defconfig 实测 CONFIG_USB_F_VSERIAL=m → usb_f_vser.ko 是模块。
+          #   4) 10d-1 实测印证：slog_bridge.ko depends: [usb_f_vser]。
+          #
+          #   → SLOG_BRIDGE=y 会把 slog_bridge.o 编进 vmlinux，而 usb_f_vser 仍是模块，
+          #     vmlinux 就带上了未定义符号。arch/arm64/Makefile:13 是
+          #     LDFLAGS_vmlinux := --no-undefined -X（Makefile:1180 export 给 link-vmlinux.sh），
+          #     → Image 链接阶段直接失败。
+          #   要一起做，必须同时把 USB_F_VSERIAL 抬成 y（原厂 4.14 device-kconfig:3314 就是 y），
+          #   那是另一项改动，留到 10d-3 单独验证。
+          echo "=== 第 10d-2 轮：11 项必须内建 ==="
+          for k in CONFIG_SPRD_SIPC_ZERO_COPY_SIPX CONFIG_SPRD_SIPC_SPIPE \
+                   CONFIG_SPRD_SIPC_SPOOL CONFIG_SPRD_SIPC_SETH \
+                   CONFIG_SPRD_SIPC_SBUF_BRIDGE CONFIG_SPRD_SIPC_SBLOCK_BRIDGE \
+                   CONFIG_SPRD_IPA_V3 CONFIG_SPRD_IPA_ETH CONFIG_SPRD_IPA_USB \
+                   CONFIG_SPRD_IPA_DELEGATE CONFIG_SPRD_IMS_BRIDGE; do
+            if grep -qE "^$k=y$" out/.config; then
+              echo "OK   $k=y（内建）"
+            else
+              echo "!!   $k 不是 =y：$(grep -E "^$k=|^# $k is not set" out/.config || echo '(不存在)')"
+              MISSING=1
+            fi
+          done
+
+          # 反向检查：本轮故意不做的那一项必须仍然是 m。
+          # 若它被别的 select 顶成 y，就会踩上面那条链接阻断 —— 这里提前拦住。
+          echo "=== 第 10d-2 轮：SLOG_BRIDGE 必须仍是 m（本轮故意不做）==="
+          if grep -qE "^CONFIG_SPRD_SIPC_SLOG_BRIDGE=m$" out/.config; then
+            echo "OK   CONFIG_SPRD_SIPC_SLOG_BRIDGE=m（符合预期）"
+          else
+            echo "!!   CONFIG_SPRD_SIPC_SLOG_BRIDGE 不是 m：$(grep -E "^CONFIG_SPRD_SIPC_SLOG_BRIDGE=|^# CONFIG_SPRD_SIPC_SLOG_BRIDGE is not set" out/.config || echo '(不存在)')"
+            echo "     若是 y，vmlinux 会引用 usb_f_vser.ko 里的三个 vser_* 符号，链接必挂"
+            MISSING=1
+          fi
+
+          # 无 prompt / 受本轮影响的连带符号：只打印，不判定。
+          echo "=== 第 10d-2 轮：连带符号实际值（仅供参考，不判定）==="
+          for k in CONFIG_UNISOC_SIPC_SLOG_BRIDGE_5G CONFIG_SPRD_SIPC_MEM_CACHE_EN \
+                   CONFIG_SPRD_SIPC_WCN CONFIG_SPRD_IMS_BRIDGE_TRANSIT \
+                   CONFIG_SPRD_IMS_BRIDGE_TEST; do
+            printf '%-42s %s\n' "$k" \
+              "$(grep -E "^$k=|^# $k is not set" out/.config || echo '(不存在)')"
+          done
+
+          # 前几轮成果必须保住（累积，不能只查本轮）
+          echo "=== 第 10d-2 轮：前轮成果必须保住 ==="
+          for k in CONFIG_TRUSTY CONFIG_TRUSTY_VIRTIO CONFIG_TRUSTY_VIRTIO_IPC \
+                   CONFIG_SPRD_GPU_COOLING_DEVICE CONFIG_SPRD_THERMAL CONFIG_ION_SPRD \
+                   CONFIG_UNISOC_MAILBOX CONFIG_SPRD_SIPC \
+                   CONFIG_UNISOC_MAILBOX_R2 CONFIG_SPRD_MODEM_POWER_MANAGER; do
+            grep -qE "^$k=y$" out/.config || { echo "!! 前轮成果丢了: $k"; MISSING=1; }
+          done
+
           if [ "$MISSING" != 0 ]; then
             echo "=== 配置未就绪，中止（不浪费编译时间）==="
             exit 1
@@ -564,30 +666,31 @@ jobs:
           ANY=$(find out -name '*.ko' | head -1 || true)
           [ -n "$ANY" ] && modinfo "$ANY" 2>/dev/null | grep vermagic
 
-          # ===== 第 10d-1 轮专属验收 =====
-          # 10c 基线 146。
-          # 本轮把 UNISOC_MAILBOX + SPRD_SIPC 改 =y，预期消失 3 个 .ko：
-          #   sipc-core（SPRD_SIPC=y）
-          #   sprd_power_manager（被 SPRD_SIPC select）
-          #   unisoc-mailbox（UNISOC_MAILBOX=y）
-          # 146 − 3 = 143。
+          # ===== 第 10d-2 轮专属验收（累积：10b / 10c / 10d-1 的判据一条不丢）=====
+          # 10d-1 基线 143。
+          # 本轮 11 项改 =y，预期消失 11 个 .ko：
+          #   sipx / spipe / spool / seth / sbuf_bridge / sblock_bridge   （sipc 6 项）
+          #   sipa-core / sipa_eth / sipa_usb / sipa-dele                 （ipa 4 项）
+          #   ims_bridge                                                  （ims 1 项）
+          # 143 − 11 = 132。
           # 判「减法 + 符号」，不判总数增减本身（总数只打印，异常靠下面的名单兜）。
-          echo "=== 第 10d-1 轮专属验收 ==="
+          echo "=== 第 10d-2 轮专属验收 ==="
           KO_TOTAL=$(find out -name '*.ko' | wc -l)
-          echo ".ko 总数: $KO_TOTAL （10c 基线 146；预期 143 = 146 − 3）"
+          echo ".ko 总数: $KO_TOTAL （10d-1 基线 143；预期 132 = 143 − 11）"
           VERIFY_FAIL=0
 
-          # --- 1) 必须消失的 6 个 ---
-          # 前三个是 10b/10c 的成果（累积复核，不能只靠闸门——闸门和验收之间隔着编译，
-          #   olddefconfig 或别的 select 可能在这两步之间改变值）；
-          # 后三个是本轮新目标。注意它们不在同一目录，find 全树找。
+          # --- 1) 必须消失的 17 个（累积复核 6 + 本轮 11）---
+          # 复核不能只靠闸门：闸门和验收之间隔着 40 分钟编译，
+          #   olddefconfig 或别的 select 可能在这两步之间改变值。
+          # 前 6 个是 10b/10c/10d-1 的成果；后 11 个是本轮目标。
+          # 它们不在同一目录，find 全树找。
           #   trusty-virtio / trusty-ipc / sprd-ion：10b/10c 成果
-          #   sipc-core（SPRD_SIPC=y）
-          #   sprd_power_manager（被 SPRD_SIPC select）
-          #   unisoc-mailbox（UNISOC_MAILBOX=y）
+          #   sipc-core / sprd_power_manager / unisoc-mailbox：10d-1 成果
           echo "--- 必须消失（内建后不再产 .ko）---"
           for m in trusty-virtio trusty-ipc sprd-ion \
-                   sipc-core sprd_power_manager unisoc-mailbox; do
+                   sipc-core sprd_power_manager unisoc-mailbox \
+                   sipx spipe spool seth sbuf_bridge sblock_bridge \
+                   sipa-core sipa_eth sipa_usb sipa-dele ims_bridge; do
             f=$(find out -name "$m.ko" | head -1 || true)
             if [ -z "$f" ]; then
               echo "OK       没有 $m.ko"
@@ -597,14 +700,16 @@ jobs:
             fi
           done
 
-          # --- 2) 必须仍在的（本轮没动的）---
-          # 共 6 个，全部在 146 基线里，10d-1 不该动任何一个。
+          # --- 2) 必须仍在的（本轮没动的 / 本轮故意不做的）---
+          # 共 6 个，全部在 143 基线里。
           #   trusty-tui / sprd_shm / sprd_thermal_r5p0 / sprd_npu_cooling：10b/10c 的复核
-          #   ims_bridge / ims_bridge_t：本轮没设 SPRD_IMS_BRIDGE(_TRANSIT)，两个都该在。
-          #     ims_bridge_t 只依赖 sipc-core，内建后 depends 变空但 .ko 仍在。
-          echo "--- 必须仍在（本轮未动）---"
+          #   slog_bridge：本轮**故意不做**（见闸门段长注释），必须仍在且仍是 =m
+          #   ims_bridge_t：Kconfig 原文 "only on orca board"，本机 TYH212U/ARES，
+          #     且原厂 4.14 没这个符号；本轮不设 SPRD_IMS_BRIDGE_TRANSIT，它该在。
+          #     ims_bridge 本轮已内建（.ko 消失），改由上面「必须消失」覆盖。
+          echo "--- 必须仍在（本轮未动 / 本轮故意不做）---"
           for m in trusty-tui sprd_shm sprd_thermal_r5p0 sprd_npu_cooling \
-                   ims_bridge ims_bridge_t; do
+                   slog_bridge ims_bridge_t; do
             f=$(find out -name "$m.ko" | head -1 || true)
             if [ -n "$f" ]; then
               echo "OK       $m.ko 仍存在"
@@ -724,21 +829,23 @@ jobs:
             VERIFY_FAIL=1
           fi
 
-          # --- 8) 依赖变化检查：这 16 个模块不该再依赖 sipc-core ---
-          # 10c 的依赖全景里，这 16 个 .ko 的 depends 都含 sipc-core。
-          # 本轮 sipc-core 进 vmlinux 后，这 16 个的 depends 里 sipc-core 必须消失。
+          # --- 8) 依赖变化检查：仍未内建的 8 个模块不该再依赖 sipc-core ---
+          # 10c 依赖全景里原有一批模块的 depends 含 sipc-core。
+          # 10d-1 已证明其中 16 个都不再依赖；10d-2 之后其中 8 个自己变成内建、
+          # .ko 消失（seth / sipa-dele / sblock_bridge / sbuf_bridge /
+          # sipx / spipe / spool / ims_bridge），已由上面「必须消失」覆盖。
+          # 这里只剩 8 个仍需查 depends。
           #
           # 【关键：找不到 .ko 要判失败，不能 continue】
-          #   这 16 个全在 146 基线里，10d-1 不该动它们任何一个。
-          #   若某个 .ko 意外消失（比如 spipe.ko 没编出来），旧写法 `[ -z "$f" ] && continue`
+          #   这 8 个全在 143 基线里，本轮不该动它们任何一个。
+          #   若某个 .ko 意外消失，旧写法 `[ -z "$f" ] && continue`
           #   会静默跳过、让失败看起来像成功。这里必须 VERIFY_FAIL=1。
-          echo "=== 10d-1 依赖变化：这 16 个模块不该再依赖 sipc-core ==="
-          for m in sprd_ddr_dvfs sprd_cp_dvfs sensorhub seth sipa-dele \
-                   sblock_bridge sbuf_bridge sipx slog_bridge spipe spool \
-                   sprd_modem_loader wcn_bsp sprd_pmic_wdt ims_bridge ims_bridge_t; do
+          echo "=== 依赖变化：这 8 个仍未内建的模块不该再依赖 sipc-core ==="
+          for m in sprd_ddr_dvfs sprd_cp_dvfs sensorhub slog_bridge \
+                   sprd_modem_loader wcn_bsp sprd_pmic_wdt ims_bridge_t; do
             f=$(find out -name "$m.ko" | head -1 || true)
             if [ -z "$f" ]; then
-              echo "!! $m.ko 意外消失 —— 10d-1 不该动它（在 146 基线里）"
+              echo "!! $m.ko 意外消失 —— 10d-2 不该动它（在 143 基线里）"
               VERIFY_FAIL=1
               continue
             fi
@@ -749,13 +856,12 @@ jobs:
             esac
           done
 
-          # --- 9) 这两个的 depends 应变空（强证据，但不强判）---
-          # sbuf_bridge 原 depends: sipc-core,sprd_power_manager
-          # sprd_modem_loader 原 depends: sprd_power_manager,sipc-core
-          # 两个依赖源都进 vmlinux 后应变空。但若它们还有我们没数全的其他依赖，
-          # 变不空也正常 → 用 INFO 不用 VERIFY_FAIL，只作参考。
-          echo "=== 这两个的 depends 应变空 ==="
-          for m in sbuf_bridge sprd_modem_loader; do
+          # --- 9) sprd_modem_loader 的 depends 应变空（强证据，但不强判）---
+          # 原 depends: sprd_power_manager,sipc-core，两个依赖源都进 vmlinux 后应变空。
+          # 若它还有我们没数全的其他依赖，变不空也正常 → 用 INFO 不用 VERIFY_FAIL。
+          echo "=== sprd_modem_loader 的 depends 应变空 ==="
+          # sbuf_bridge 本轮已内建（.ko 消失），不在这一条里查，改由「必须消失」覆盖。
+          for m in sprd_modem_loader; do
             f=$(find out -name "$m.ko" | head -1 || true)
             [ -z "$f" ] && continue
             d=$(modinfo "$f" 2>/dev/null | sed -n 's/^depends:[[:space:]]*//p')
@@ -763,6 +869,81 @@ jobs:
               echo "OK $m.ko depends 已变空（sipc-core + sprd_power_manager 都进 vmlinux）"
             else
               echo "INFO $m.ko depends: [${d}]（预期空，但有其他依赖）"
+            fi
+          done
+
+          # --- 判据 F①②③：11 个内建项的独立证据（本轮新增，以后每轮都带）---
+          # 【为什么必须有这一条】
+          #   11 个目标里 9 个零 EXPORT_SYMBOL：spipe / spool / seth / sbuf_bridge /
+          #   sblock_bridge / sipa_eth / sipa_usb / sipa-dele / ims_bridge。
+          #   对它们，「.ko 消失 + depends 变空」在「真内建」和「开关被静默关掉」
+          #   两种情况下完全一样。CONFIG_LTO_CLANG + CONFIG_CFI_CLANG 又会改写/内联
+          #   static 符号名，所以 System.map 对这 9 个不可靠。
+          #   out/modules.builtin 由 obj-Y 驱动
+          #   （Makefile.modbuiltin:14/36/43；confdata.c:729 只收 S_TRISTATE 且值 != n），
+          #   与符号名 / static / LTO / CFI 全部无关。
+          echo "=== 判据 F①：11 个 .ko 必须在 modules.builtin、且离开 modules.order ==="
+          if [ ! -f out/modules.builtin ]; then
+            echo "!!   out/modules.builtin 不存在（make modules 没生成？）"
+            VERIFY_FAIL=1
+          fi
+          if [ ! -f out/modules.order ]; then
+            echo "!!   out/modules.order 不存在"
+            VERIFY_FAIL=1
+          fi
+          # 按 basename 匹配，不按完整路径：语义是「这个模块在 builtin 列表里、
+          # 不在 order 列表里」，与 kbuild 的 objtree 前缀写法无关，
+          # 不会因路径写法差异假失败。命中时把实际那一行打出来，路径也一并可见。
+          # （sipx / seth / spool 等名字互不为后缀，不会互相误命中。）
+          for m in sipx spipe spool seth sbuf_bridge sblock_bridge \
+                   sipa-core sipa_eth sipa_usb sipa-dele ims_bridge; do
+            hit=$(grep -E "/${m}[.]ko$" out/modules.builtin 2>/dev/null | head -1)
+            if [ -n "$hit" ]; then
+              echo "OK   builtin: $hit"
+            else
+              echo "!!   不在 modules.builtin: $m.ko（=y 没生效）"
+              VERIFY_FAIL=1
+            fi
+            still=$(grep -E "/${m}[.]ko$" out/modules.order 2>/dev/null | head -1)
+            if [ -n "$still" ]; then
+              echo "!!   仍在 modules.order: $still（还是 =m）"
+              VERIFY_FAIL=1
+            fi
+          done
+
+          # --- 判据 F②：有导出的 2 个模块，查非 static 全局符号确实进了 vmlinux ---
+          echo "=== 判据 F②：sipx / sipa-core 的导出符号在 System.map ==="
+          if [ -f out/System.map ]; then
+            for s in sipx_get_ack_blk_len sipx_get sipx_put sipa_get_ep_info; do
+              if grep -qE "[[:space:]]${s}$" out/System.map; then
+                echo "OK   $s 在 System.map 里"
+              else
+                echo "!!   $s 不在 —— 对应模块的 =y 没真正生效"
+                VERIFY_FAIL=1
+              fi
+            done
+          else
+            echo "!!   out/System.map 不存在 —— 判据 F② 不成立"
+            VERIFY_FAIL=1
+          fi
+
+          # --- 判据 F③：sipa-core 进 vmlinux 的连带证据 ---
+          # sfp_core / sprd-pamu3 的开关本轮没动，它们仍产出 .ko，
+          # 但 depends 里的 sipa-core 应当消失（符号改由 vmlinux 提供）。
+          echo "=== 判据 F③：sfp_core / sprd-pamu3 的 depends 应变空 ==="
+          for m in sfp_core sprd-pamu3; do
+            f=$(find out -name "$m.ko" | head -1 || true)
+            if [ -z "$f" ]; then
+              echo "!!   $m.ko 不见了（开关本轮没动，不该消失）"
+              VERIFY_FAIL=1
+            else
+              d=$(modinfo "$f" 2>/dev/null | sed -n 's/^depends:[[:space:]]*//p')
+              if [ -z "$d" ]; then
+                echo "OK   $m.ko depends 已变空（sipa-core 进 vmlinux）"
+              else
+                echo "!!   $m.ko depends 仍是 [$d] —— sipa-core 没真内建"
+                VERIFY_FAIL=1
+              fi
             fi
           done
 
@@ -779,7 +960,16 @@ jobs:
           echo "=== 本轮 .ko 完整列表 ==="
           find out -name '*.ko' | sed 's|.*/||' | sort
           echo "总数 $KO_TOTAL"
-          echo "=== 第 10d-1 轮验收结论: $([ "$VERIFY_FAIL" = 0 ] && echo 通过 || echo 有缺失/异常) ==="
+          # 【10d-2 修复】VERIFY_FAIL 以前不参与退出码：全文 18 处、0 处参与 exit，
+          # 验收段全挂 step 照样绿（台账 C507）。这里把它接进 RC。
+          # 用 `[ "$RC" = 0 ] && RC=1` 而不是直接 RC=1：
+          # make 本来就失败时保留它的真实退出码，日志里还能分清是编译挂了还是验收挂了。
+          if [ "$VERIFY_FAIL" != 0 ]; then
+            echo "!! 验收段有失败项（VERIFY_FAIL=$VERIFY_FAIL），本 step 判失败"
+            [ "$RC" = 0 ] && RC=1
+          fi
+
+          echo "=== 第 10d-2 轮验收结论: $([ "$VERIFY_FAIL" = 0 ] && echo 通过 || echo 有缺失/异常) ==="
           echo "（本步判定「内建是否生效」；Image 能不能编看第 8 步）"
 
           exit $RC
